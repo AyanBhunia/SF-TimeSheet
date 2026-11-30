@@ -57,7 +57,10 @@ public with sharing class EmployeeTriggerHandler extends TriggerHandler {
                 if (emp.User__c != null && userMap.containsKey(emp.User__c)) {
                     User u = userMap.get(emp.User__c);
                     // Only map fields from User (not overwriting Name anymore)
-                    emp.Manager__c = u.ManagerId;
+                    // Keep a manually set manager when the User has none.
+                    if (u.ManagerId != null) {
+                        emp.Manager__c = u.ManagerId;
+                    }
                     emp.OwnerId   = u.Id;
             	}
         	}

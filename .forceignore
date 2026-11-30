@@ -13,3 +13,5 @@ package.xml
 # Optional org-only metadata (Leave Approval Process); never part of the package
 unpackaged/
 **/approvalProcesses/**
+**/reports/TimeSheetReports/**
+**/dashboards/TimeSheetDashboard/**

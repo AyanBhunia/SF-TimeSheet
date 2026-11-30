@@ -11,14 +11,22 @@ import saveWeek from '@salesforce/apex/WeeklyTimesheetController.saveWeek';
 import submitTimesheet from '@salesforce/apex/WeeklyTimesheetController.submitTimesheet';
 import { getPicklistValues, getObjectInfo } from 'lightning/uiObjectInfoApi';
 import TIMESHEET_LINE_ITEM_OBJECT from '@salesforce/schema/Timesheet_Line_Item__c';
+
 import ACTIVITY_CATEGORY_FIELD from '@salesforce/schema/Timesheet_Line_Item__c.Activity__c';
 import ABSENCE_CATEGORY_FIELD from '@salesforce/schema/Timesheet_Line_Item__c.Absence_Category__c';
 
 
 import TIMESHEET_OBJECT from '@salesforce/schema/Timesheet__c';
+
 import EMPLOYEE_OBJECT from '@salesforce/schema/Employee__c';
 import PROJECT_EMPLOYEE_OBJECT from '@salesforce/schema/Project_Employee__c';
 import TIMESHEET_LINE_OBJECT from '@salesforce/schema/Timesheet_Line_Item__c';
+import { getRecord, getFieldValue } from 'lightning/uiRecordApi';
+import STATUS_FIELD from '@salesforce/schema/Timesheet__c.Status__c';
+
+const HAS_NS = TIMESHEET_LINE_ITEM_OBJECT.objectApiName.startsWith('dbt__');
+const toOrg = r => HAS_NS ? r : Object.fromEntries(Object.entries(r).map(([k, v]) => [k.replace(/^dbt__/, ''), k === 'sobjectType' ? String(v).replace(/^dbt__/, '') : v]));
+const fromOrg = r => { if (HAS_NS || !r || typeof r !== 'object') return r; const out = { ...r }; Object.keys(r).forEach(k => { if (/__(c|r)$/.test(k)) out['dbt__' + k] = k.endsWith('__r') ? fromOrg(r[k]) : r[k]; }); return out; };
 
 // Must match SYNC_CHANNEL in timesheetTimer.
 const TIMER_SYNC_CHANNEL = 'timesheet-timer-sync';
@@ -131,6 +139,20 @@ export default class TimesheetLineItemEntry extends LightningElement {
     timerChangedWhileEditing = false;
     reloadRequestId = 0;
     timerChannel;
+    
+    lastSeenStatus;
+
+    // Reload the page when the timesheet status changes from outside this component
+    // (e.g. the standard "Submit for Approval" button).
+    @wire(getRecord, { recordId: '$recordId', fields: [STATUS_FIELD] })
+    wiredStatus({ data }) {
+        if (!data) return;
+        const status = getFieldValue(data, STATUS_FIELD);
+        if (this.lastSeenStatus !== undefined && status !== this.lastSeenStatus) {
+            window.location.reload();
+        }
+        this.lastSeenStatus = status;
+    }
 
     @track isNoteModalOpen = false;
     currentNoteDesc = '';
@@ -267,7 +289,7 @@ export default class TimesheetLineItemEntry extends LightningElement {
     fetchTimesheetData(Id, callback) {
         getWeeklyTimesheetItems({ timesheetId: Id })
             .then(result => {
-                callback(result);
+                callback(result.map(fromOrg));
             })
             .catch(error => {
                 console.error(error);
@@ -357,7 +379,7 @@ export default class TimesheetLineItemEntry extends LightningElement {
 
     loadProjects() {
         return getProjects({ empId: this.EmployeeID })
-            .then(result => {
+            .then(raw => { const result = raw.map(fromOrg);
                 this.projectOptions = [
                     { label: 'Select a Project', value: '' },
                     ...result.map(proj => {
@@ -370,14 +392,15 @@ export default class TimesheetLineItemEntry extends LightningElement {
                         }
                     }
                     return {
-                        label: proj.dbt__Project__r.Name,
-                        value: proj.dbt__Project__c,
+                        label: (proj.dbt__Project__r || proj.Project__r).Name,
+                        value: proj.dbt__Project__c || proj.Project__c,
                         billable: proj.dbt__Project__r?.dbt__Billable__c,
                         hourly_rate: proj.dbt__Hourly_Rate__c || 0,
                         active: isActive
                     };
                 })];
-                this.projectIds = result.map(proj => proj.dbt__Project__c);
+                this.projectIds = result.map(proj => proj.dbt__Project__c || proj.Project__c);
+
             })
             .then(() => {
                 getProjectActivities({ projectIds: this.projectIds })
@@ -385,7 +408,7 @@ export default class TimesheetLineItemEntry extends LightningElement {
                         // Build a map of projectId -> array of option objects
                         this.ProjectActivityMap = new Map();
                         result.forEach(item => {
-                            const pid = item.dbt__Project__c;
+                            const pid = item.dbt__Project__c || item.Project__c;
                             const arr = this.ProjectActivityMap.get(pid) || [];
                             arr.push({ label: item.Name, value: item.Name });
                             this.ProjectActivityMap.set(pid, arr);
@@ -461,8 +484,13 @@ export default class TimesheetLineItemEntry extends LightningElement {
 
             const updateDate = record => {
                 let dur = parseFloat(item.dbt__Duration__c || item.Duration__c) || 0;
-                const liStatus = item.dbt__Line_Item_Status__c || item.Line_Item_Status__c;
-                const rNotes = item.dbt__Rejection_Notes__c || item.Rejection_Notes__c;
+                const liStatus = includeId
+    ? (item.dbt__Line_Item_Status__c || item.Line_Item_Status__c)
+    : 'New';
+
+const rNotes = includeId
+    ? (item.dbt__Rejection_Notes__c || item.Rejection_Notes__c)
+    : null;
                 const isLocked =
                     liStatus === 'Submitted' ||
                     liStatus === 'Approved' ||
@@ -499,7 +527,7 @@ export default class TimesheetLineItemEntry extends LightningElement {
                     const selectedProject = this.projectOptions.find(option => option.value === item.dbt__Project__c);
                     attendanceData[key] = {
                         ...this.getBlankData("Attendance"),
-                        projectName: item.dbt__Project__c,
+                        projectName: item.dbt__Project__c || item.Project__c,
                         activityName: item.dbt__Activity__c,
                         billable: item.dbt__Project__r?.dbt__Billable__c,
                         hourlyRate: (selectedProject && selectedProject.hourly_rate) ? selectedProject.hourly_rate : 0
@@ -883,8 +911,20 @@ export default class TimesheetLineItemEntry extends LightningElement {
         ].join('|');
     }
 
-    // Resolves true when the week was saved, false when it was not.
+       // Save button: save, then reload the whole page so the header, status and actions refresh.
     async handleSave() {
+        const saved = await this.confirmAndSave();
+        if (saved) {
+            // short delay so the "Records saved" toast shows before the page reloads
+            setTimeout(() => {
+                window.location.reload();
+            }, 1000);
+        }
+        return saved;
+    }
+
+    // Resolves true when the week was saved, false when it was not. Used by Save and Submit.
+    async confirmAndSave() {
         if (this.timerChangedWhileEditing) {
             const confirmed = await LightningConfirm.open({
                 label: 'Timer changed this timesheet',
@@ -1075,8 +1115,8 @@ export default class TimesheetLineItemEntry extends LightningElement {
             // One server call, one transaction: either the whole week is saved or nothing is.
             saveWeek({
                 loadedHours,
-                upserts: upsertList,
-                deletes: deleteList.map(id => ({
+                upserts: upsertList.map(toOrg),
+                deletes: deleteList.map(id => toOrg({
                     sobjectType: 'dbt__Timesheet_Line_Item__c',
                     Id: id,
                     dbt__Duration__c: this.previousDurations.get(id) || 0
@@ -1114,14 +1154,15 @@ export default class TimesheetLineItemEntry extends LightningElement {
     async handleSubmit() {
         try {
             if (this.hasUnsavedChanges) {
-                const saved = await this.handleSave();
+                                const saved = await this.confirmAndSave();
                 if (!saved) return;
             }
             const res = await submitTimesheet({ timesheetId: this.recordId });
-            if (res === 'Success') {
+                        if (res === 'Success') {
                 this.showToast('Success', 'Timesheet submitted successfully.', 'success');
-                this.reloadGrid();
-                this.loadTimesheet();
+                setTimeout(() => {
+                    window.location.reload();
+                }, 1000);
             } else {
                 this.showToast('Error', res, 'error');
             }

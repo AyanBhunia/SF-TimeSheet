@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomNotificationType xmlns="http://soap.sforce.com/2006/04/metadata">
+    <customNotifTypeName>Timesheet Notification</customNotifTypeName>
+    <description>Bell notifications for Timesheet submission, approval, and rejection.</description>
+    <desktop>true</desktop>
+    <masterLabel>Timesheet Notification</masterLabel>
+    <mobile>true</mobile>
+    <slack>false</slack>
+</CustomNotificationType>

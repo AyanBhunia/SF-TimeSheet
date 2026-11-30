@@ -12,8 +12,8 @@
                                 <booleanFilter>1 AND 2 AND 3</booleanFilter>
                                 <criteria>
                                     <leftValue>{!Record.Status__c}</leftValue>
-                                    <operator>EQUAL</operator>
-                                    <rightValue>New</rightValue>
+                                    <operator>NE</operator>
+                                    <rightValue>Approved</rightValue>
                                 </criteria>
                                 <criteria>
                                     <leftValue>{!Record.Manager__r.Alias}</leftValue>
@@ -29,7 +29,7 @@
                         <valueListItems>
                             <value>Submit</value>
                             <visibilityRule>
-                                <booleanFilter>(1 OR 4) AND 2 AND 3</booleanFilter>
+                                <booleanFilter>1  AND 2 AND 3 AND 4</booleanFilter>
                                 <criteria>
                                     <leftValue>{!Record.Status__c}</leftValue>
                                     <operator>EQUAL</operator>
@@ -45,9 +45,9 @@
                                     <operator>NE</operator>
                                 </criteria>
                                 <criteria>
-                                    <leftValue>{!Record.Status__c}</leftValue>
+                                    <leftValue>{!Record.Is_Partial_Allowed__c}</leftValue>
                                     <operator>EQUAL</operator>
-                                    <rightValue>Submitted</rightValue>
+                                    <rightValue>False</rightValue>
                                 </criteria>
                             </visibilityRule>
                         </valueListItems>

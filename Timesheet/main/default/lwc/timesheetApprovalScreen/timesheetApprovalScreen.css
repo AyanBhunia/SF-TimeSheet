@@ -231,6 +231,26 @@
     font-size: 0.8125rem;
 }
 
+/* Info icon in the same brown as the banner text. */
+.tli-sticky-banner lightning-icon {
+    --slds-c-icon-color-foreground-default: #92400e;
+    --sds-c-icon-color-foreground-default: #92400e;
+}
+
+/* Load More: centred below the table rows. */
+.tli-load-more {
+    display: flex;
+    justify-content: center;
+    padding: 0.75rem 0;
+    border-top: 1px solid #cfe0f5;
+}
+
+/* Refresh is disabled while records are being loaded. */
+.tli-refresh-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
 .tli-loading-overlay {
     position: absolute;
     inset: 0;
@@ -736,4 +756,12 @@ input.tli-col-checkbox[data-indeterminate="true"]::after {
     display: inline-flex;
     align-items: center;
     gap: 6px;
+}
+
+/* "+N more" under the timesheet names of a grouped row. */
+.tli-timesheet-more {
+    margin-top: 2px;
+    color: #0969da;
+    font-size: 0.7rem;
+    font-weight: 600;
 }

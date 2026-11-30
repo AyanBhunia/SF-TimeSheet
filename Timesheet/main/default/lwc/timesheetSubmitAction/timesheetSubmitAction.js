@@ -31,6 +31,10 @@ export default class TimesheetSubmitAction extends LightningElement {
                 await notifyRecordUpdateAvailable([
                     { recordId: this.recordId }
                 ]);
+
+                setTimeout(() => {
+                    window.location.reload();
+                }, 1000);
             } else {
                 this.showToast('Error', result, 'error');
             }

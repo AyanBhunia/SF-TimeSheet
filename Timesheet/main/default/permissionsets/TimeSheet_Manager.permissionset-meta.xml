@@ -68,6 +68,10 @@
         <apexClass>WeeklyTimesheetController</apexClass>
         <enabled>true</enabled>
     </classAccesses>
+    <classAccesses>
+        <apexClass>TimesheetApprovalController</apexClass>
+        <enabled>true</enabled>
+    </classAccesses>
     <customMetadataTypeAccesses>
         <enabled>true</enabled>
         <name>Timesheet_Default_Value__mdt</name>
@@ -406,6 +410,21 @@
     </fieldPermissions>
     <fieldPermissions>
         <editable>false</editable>
+        <field>Timesheet_Line_Item__c.Line_Item_Status__c</field>
+        <readable>true</readable>
+    </fieldPermissions>
+    <fieldPermissions>
+        <editable>false</editable>
+        <field>Timesheet_Line_Item__c.Rejection_Notes__c</field>
+        <readable>true</readable>
+    </fieldPermissions>
+    <fieldPermissions>
+        <editable>false</editable>
+        <field>Timesheet__c.Is_Partial_Allowed__c</field>
+        <readable>true</readable>
+    </fieldPermissions>
+    <fieldPermissions>
+        <editable>false</editable>
         <field>Timesheet__c.Absence_Hours__c</field>
         <readable>true</readable>
     </fieldPermissions>
@@ -420,6 +439,11 @@
         <readable>true</readable>
     </fieldPermissions>
 
+    <fieldPermissions>
+        <editable>false</editable>
+        <field>Timesheet__c.Employee__c</field>
+        <readable>true</readable>
+    </fieldPermissions>
     <fieldPermissions>
         <editable>false</editable>
         <field>Timesheet__c.End_Date__c</field>
@@ -575,6 +599,10 @@
     </tabSettings>
     <tabSettings>
         <tab>PTO</tab>
+        <visibility>Visible</visibility>
+    </tabSettings>
+    <tabSettings>
+        <tab>Timesheet_Approval</tab>
         <visibility>Visible</visibility>
     </tabSettings>
     <tabSettings>

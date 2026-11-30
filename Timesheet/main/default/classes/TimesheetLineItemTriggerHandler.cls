@@ -1,3 +1,4 @@
+
 public with sharing class TimesheetLineItemTriggerHandler extends TriggerHandler {
 
     private static String errorMessage = 'You do not have access, Please contact system admin';
@@ -44,13 +45,9 @@ public with sharing class TimesheetLineItemTriggerHandler extends TriggerHandler
         checkDayTotals(timesheetLineItems);
     }
 
-<<<<<<< HEAD
-    public static void beforeUpdate(List<Timesheet_Line_Item__c> timesheetLineItems){
-=======
     public static void beforeUpdate(
         List<Timesheet_Line_Item__c> timesheetLineItems
     ) {
->>>>>>> 234ca7d (Partial Submit and Manager Approval)
         checkForDuplicateTimesheetLineItem(timesheetLineItems);
         updateBillableField(timesheetLineItems);
         LeaveValidator.checkLineItems(timesheetLineItems);
@@ -66,51 +63,74 @@ public with sharing class TimesheetLineItemTriggerHandler extends TriggerHandler
      */
     public static void checkDayTotals(List<Timesheet_Line_Item__c> timesheetLineItems){
         Map<String, List<Timesheet_Line_Item__c>> byDay = new Map<String, List<Timesheet_Line_Item__c>>();
+
         for(Timesheet_Line_Item__c item : timesheetLineItems){
             if(item.Employee__c == null || item.Date__c == null){
                 continue;
             }
+
             String key = dayKey(item.Employee__c, item.Date__c);
+
             if(!byDay.containsKey(key)){
                 byDay.put(key, new List<Timesheet_Line_Item__c>());
             }
+
             byDay.get(key).add(item);
         }
+
         Set<Id> employeeIds = new Set<Id>();
         Set<Date> dates = new Set<Date>();
+
         for(List<Timesheet_Line_Item__c> rows : byDay.values()){
             if(rows.size() > 1){
                 employeeIds.add(rows[0].Employee__c);
                 dates.add(rows[0].Date__c);
             }
         }
+
         if(employeeIds.isEmpty()){
             return;
         }
 
         Set<Id> savingIds = new Set<Id>();
+
         for(Timesheet_Line_Item__c item : timesheetLineItems){
             if(item.Id != null){
                 savingIds.add(item.Id);
             }
         }
+
         Map<String, Decimal> saved = new Map<String, Decimal>();
-        for(AggregateResult ar : [SELECT Employee__c employeeId, Date__c day, SUM(Duration__c) hours
-                                  FROM Timesheet_Line_Item__c
-                                  WHERE Employee__c IN :employeeIds AND Date__c IN :dates AND Id NOT IN :savingIds
-                                  GROUP BY Employee__c, Date__c]){
-            saved.put(dayKey((Id) ar.get('employeeId'), (Date) ar.get('day')), (Decimal) ar.get('hours'));
+
+        for(AggregateResult ar : [
+            SELECT Employee__c employeeId, Date__c day, SUM(Duration__c) hours
+            FROM Timesheet_Line_Item__c
+            WHERE Employee__c IN :employeeIds
+            AND Date__c IN :dates
+            AND Id NOT IN :savingIds
+            GROUP BY Employee__c, Date__c
+        ]){
+            saved.put(
+                dayKey((Id) ar.get('employeeId'), (Date) ar.get('day')),
+                (Decimal) ar.get('hours')
+            );
         }
+
         Decimal max = LeaveValidator.dailyMax();
+
         for(String key : byDay.keySet()){
             List<Timesheet_Line_Item__c> rows = byDay.get(key);
+
             if(rows.size() < 2){
                 continue;
             }
+
             Decimal total = saved.get(key) == null ? 0 : saved.get(key);
+
             for(Timesheet_Line_Item__c row : rows){
                 total += row.Duration__c == null ? 0 : row.Duration__c;
             }
+
             if(total > max){
                 for(Timesheet_Line_Item__c row : rows){
                     row.Hours_Limit_Exceeded__c = true;
@@ -168,13 +188,7 @@ public with sharing class TimesheetLineItemTriggerHandler extends TriggerHandler
         if (!eligible.isEmpty()) {
             AccrualCalculationService.calculateTimesheetAccruals(eligible);
 
-            SObjectAccessDecision securityDecision =
-                Security.stripInaccessible(
-                    AccessType.UPDATABLE,
-                    eligible
-                );
-
-            Database.update(securityDecision.getRecords(), false);
+            new ParentTimesheetWriter().updateRecords(eligible);
 
             if (!empIds.isEmpty()) {
                 AccrualCalculationService.recalculateEmployeeTotals(empIds);
@@ -451,25 +465,33 @@ public with sharing class TimesheetLineItemTriggerHandler extends TriggerHandler
             // Check only existing line items.
             // No requirement for all seven days to contain entries.
             Boolean allLineItemsApproved = true;
+            Integer newItemCount = 0;
 
             for (Timesheet_Line_Item__c li : items) {
                 if (li.Line_Item_Status__c != 'Approved') {
                     allLineItemsApproved = false;
-                    break;
+                }
+
+                if (li.Line_Item_Status__c == 'New') {
+                    newItemCount++;
                 }
             }
 
-            // Approve parent only when weekly hours are met
+            // Approve only when weekly hours are met
             // and all existing line items are Approved.
-            String newStatus =
-                (
-                    parent.Met_Weekly_Hours__c == true
-                    && allLineItemsApproved
-                )
-                ? 'Approved'
-                : 'Submitted';
+            // If all line items are New, parent status becomes New.
+            // Any other combination becomes Submitted.
+            String newStatus;
 
-            if (parent.Status__c != newStatus) {
+            if (parent.Met_Weekly_Hours__c == true && allLineItemsApproved) {
+                newStatus = 'Approved';
+            } else if (newItemCount == items.size()) {
+                newStatus = 'New';
+            } else {
+                newStatus = 'Submitted';
+            }
+
+            if (newStatus != parent.Status__c) {
                 parentsToUpdate.add(
                     new Timesheet__c(
                         Id = parent.Id,
@@ -480,16 +502,17 @@ public with sharing class TimesheetLineItemTriggerHandler extends TriggerHandler
         }
 
         if (!parentsToUpdate.isEmpty()) {
-            SObjectAccessDecision securityDecision =
-                Security.stripInaccessible(
-                    AccessType.UPDATABLE,
-                    parentsToUpdate
-                );
+            new ParentTimesheetWriter().updateRecords(parentsToUpdate);
+        }
+    }
 
-            Database.update(
-                securityDecision.getRecords(),
-                false
-            );
+    // Status__c and Accrued_Hours__c on the parent are kept in sync by this trigger, not typed by
+    // the user. A manager approving line items has Read-only (View All) on Timesheet__c, and
+    // stripInaccessible(UPDATABLE) throws NoAccessException for a user without object Edit, so
+    // these derived values are written in system mode. allOrNone=false keeps the old behaviour.
+    private without sharing class ParentTimesheetWriter {
+        public void updateRecords(List<Timesheet__c> records) {
+            Database.update(records, false, AccessLevel.SYSTEM_MODE);
         }
     }
 }

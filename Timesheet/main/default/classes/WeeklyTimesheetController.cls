@@ -301,8 +301,17 @@ public with sharing class WeeklyTimesheetController {
                 WHERE Id = :timesheetId
                 WITH SECURITY_ENFORCED
             ];
-            System.debug('### SUBMIT METHOD STARTED ###');
-            System.debug('### TIMESHEET STATUS = ' + ts.Status__c);
+
+            // Only the employee (or owner) of this timesheet may submit it
+            Integer mine = [
+                SELECT COUNT() FROM Timesheet__c
+                WHERE Id = :timesheetId
+                AND (Employee__r.User__c = :UserInfo.getUserId() OR OwnerId = :UserInfo.getUserId())
+                WITH SYSTEM_MODE
+            ];
+            if (mine == 0) {
+                return 'Error: You can only submit your own timesheet.';
+            }
 
             // Approved Timesheet cannot be submitted again
             if (ts.Status__c == 'Approved') {
@@ -332,43 +341,18 @@ public with sharing class WeeklyTimesheetController {
                 return 'Error: There are no new line items to submit.';
             }
 
-            // Update only the New line items
-            if (!itemsToSubmit.isEmpty()) {
-                SObjectAccessDecision liDecision =
-                    Security.stripInaccessible(
-                        AccessType.UPDATABLE,
-                        itemsToSubmit,
-                        true
-                    );
-
-                update liDecision.getRecords();
-            }
+            // System mode on purpose: Timesheet User has no Edit on Line_Item_Status__c.
+            // Access is checked above (own timesheet only).
+            Database.update(itemsToSubmit, AccessLevel.SYSTEM_MODE);
 
             // Parent Timesheet becomes Submitted
             ts.Status__c = 'Submitted';
 
-            SObjectAccessDecision tsDecision =
-                Security.stripInaccessible(
-                    AccessType.UPDATABLE,
-                    new List<Timesheet__c>{ ts },
-                    true
-                );
+            // System mode on purpose: Timesheet User has no Edit on Timesheet__c.
+            // Access is checked above (own timesheet only).
+            Database.update(ts, AccessLevel.SYSTEM_MODE);
 
-            update tsDecision.getRecords();
-
-            // Lock the Timesheet record immediately
-            Approval.LockResult[] lockResults =
-                Approval.lock(new List<Id>{ timesheetId });
-
-            if (!lockResults[0].isSuccess()) {
-                String errorMessage = 'Unable to lock Timesheet record.';
-
-                for (Database.Error err : lockResults[0].getErrors()) {
-                    errorMessage += ' ' + err.getMessage();
-                }
-
-                throw new AuraHandledException(errorMessage);
-            }
+            TimesheetNotifier.submitted(new Set<Id>{ timesheetId });
 
             return 'Success';
 

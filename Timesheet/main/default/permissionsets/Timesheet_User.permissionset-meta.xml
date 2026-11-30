@@ -378,6 +378,16 @@
     </fieldPermissions>
     <fieldPermissions>
         <editable>false</editable>
+        <field>Timesheet_Line_Item__c.Line_Item_Status__c</field>
+        <readable>true</readable>
+    </fieldPermissions>
+    <fieldPermissions>
+        <editable>false</editable>
+        <field>Timesheet_Line_Item__c.Rejection_Notes__c</field>
+        <readable>true</readable>
+    </fieldPermissions>
+    <fieldPermissions>
+        <editable>false</editable>
         <field>Timesheet__c.Absence_Hours__c</field>
         <readable>true</readable>
     </fieldPermissions>
@@ -394,12 +404,22 @@
 
     <fieldPermissions>
         <editable>false</editable>
+        <field>Timesheet__c.Employee__c</field>
+        <readable>true</readable>
+    </fieldPermissions>
+    <fieldPermissions>
+        <editable>false</editable>
         <field>Timesheet__c.End_Date__c</field>
         <readable>true</readable>
     </fieldPermissions>
     <fieldPermissions>
         <editable>false</editable>
         <field>Timesheet__c.Holiday_Hours__c</field>
+        <readable>true</readable>
+    </fieldPermissions>
+    <fieldPermissions>
+        <editable>false</editable>
+        <field>Timesheet__c.Is_Partial_Allowed__c</field>
         <readable>true</readable>
     </fieldPermissions>
     <fieldPermissions>
@@ -441,7 +461,22 @@
         <editable>false</editable>
         <field>Timesheet__c.Weekly_Goal_Completion_Percent__c</field>
         <readable>true</readable>
-    </fieldPermissions>
+    </fieldPermissions><fieldPermissions>
+    <editable>false</editable>
+    <field>Timesheet__c.Is_Partial_Allowed__c</field>
+    <readable>true</readable>
+</fieldPermissions>
+<fieldPermissions>
+    <editable>false</editable>
+    <field>Timesheet_Line_Item__c.Line_Item_Status__c</field>
+    <readable>true</readable>
+</fieldPermissions>
+<fieldPermissions>
+    <editable>false</editable>
+    <field>Timesheet_Line_Item__c.Rejection_Notes__c</field>
+    <readable>true</readable>
+</fieldPermissions>
+
     <fieldPermissions>
         <editable>false</editable>
         <field>Timesheet__c.Weekly_Goal_Completion__c</field>

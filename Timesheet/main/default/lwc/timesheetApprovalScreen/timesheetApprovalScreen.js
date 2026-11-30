@@ -5,8 +5,24 @@ import rejectLineItemsWithNotes from '@salesforce/apex/TimesheetApprovalControll
 import approveTimesheets from '@salesforce/apex/TimesheetApprovalController.approveTimesheets';
 import rejectTimesheets from '@salesforce/apex/TimesheetApprovalController.rejectTimesheets';
 import { ShowToastEvent } from 'lightning/platformShowToastEvent';
+import TIMESHEET_LINE_ITEM_OBJECT from '@salesforce/schema/Timesheet_Line_Item__c';
 
-const MAIN_MAX = 200;
+// Apex returns line items with org keys (Duration__c here, dbt__Duration__c in the package org).
+// fromOrg adds the dbt__ keys in an unnamespaced org, so the dbt__ reads below work in both.
+const HAS_NS = TIMESHEET_LINE_ITEM_OBJECT.objectApiName.startsWith('dbt__');
+const fromOrg = r => { if (HAS_NS || !r || typeof r !== 'object') return r; const out = { ...r }; Object.keys(r).forEach(k => { if (/__(c|r)$/.test(k)) out['dbt__' + k] = k.endsWith('__r') ? fromOrg(r[k]) : r[k]; }); return out; };
+
+// Records shown at first and added by each Load More click.
+const DISPLAY_PAGE_SIZE = 50;
+
+// Timesheet names listed in the Timesheet column of a grouped row; the rest shows as "+N more".
+const TIMESHEET_NAMES_SHOWN = 3;
+
+// One shared collator: natural order (TS-2 before TS-10) without building a collator per comparison.
+const NAME_COLLATOR = new Intl.Collator(undefined, { numeric: true });
+
+// Columns that cannot be grouped by.
+const NON_GROUPABLE_COLUMN_IDS = new Set(['duration', 'activityName']);
 
 const MAIN_COLUMN_DEFS = [
 { id: 'employeeName', label: 'Employee', fieldName: 'employeeName', order: 1, isExpanded: true, isDuration: false, sortDirection: 'asc', isFilterOpen: false },
@@ -37,11 +53,33 @@ window.localStorage.getItem('managerApprovalCustomEndDate') || null;
 @track groupingIndexes = [];
 
 _rawRows = [];
-_groupedRows = [];
-@track tableRows = [];
+tableRows = []; // always replaced, never mutated: no @track (deep proxies are slow on thousands of rows)
 @track totalCount = 0;
 
-@track _selectedRowMap = {};
+// Load More: the full filtered + sorted set and its group totals are kept here;
+// only the first visibleRecordCount records are rendered.
+visibleRecordCount = DISPLAY_PAGE_SIZE;
+_sortedRows = [];
+_groupStats = new Map(); // group key -> { count, totalDuration } over the complete set
+
+// Loading state.
+@track isRetrieving = false;
+_fetchToken = 0;
+
+// Selection = set of record ids (line item ids; timesheet ids for non-partial rows).
+// Deliberately not @track: every change re-renders through tableRows / selectedLineItemIds.
+_selectedIds = new Set();
+
+// Built once per _recompute for the complete filtered + sorted set.
+_sortedKeys = [];       // per grouping level: group key of every sorted row
+_groupTotals = [];      // per grouping level: Map(group key -> selectable records)
+_idToIndex = new Map(); // row id -> index in _sortedRows
+_timesheetMode = false;
+_summarySortColId = null; // right-hand column the user explicitly clicked sort on (orders group rows by summary)
+_groupLevels = 0;       // number of active grouping levels of the last _recompute
+_groupRows = [];        // one entry per deepest-level group, in display order (grouped view only)
+
+@track isLoadingMore = false;
 
 selectedTimesheetIds = [];
 selectedLineItemIds = [];
@@ -54,7 +92,7 @@ _processedRowIds = new Set();
 @track timesheetFilterSelections = null;
 @track timesheetSortDirection = 'asc';
 @track allTimesheetNames = [];
-@track allFilterValues = {};
+allFilterValues = {};
 
 _dragColId = null;
 _dragTarget = null;
@@ -69,23 +107,14 @@ get isCustomDate() {
 return this.dateRange === 'Custom';
 }
 
-// Checks whether no rows are selected.
+// Checks whether nothing is selected (what Approve / Reject would send).
 get isNoSelection() {
-if (!Array.isArray(this.tableRows)) {
-    return true;
-}
-
-return !this.tableRows.some(
-    row =>
-        !row.hidden &&
-        !row.actioned &&
-        row.selected === true
-);
+return this.selectedLineItemIds.length === 0 &&
+    this.selectedTimesheetIds.length === 0;
 }
 
 get isTimesheetApprovalMode() {
-return this._rawRows.length > 0 &&
-this._rawRows.every(row => row.isPartialAllowed === false);
+return this._timesheetMode;
 }
 get timesheetSortIcon() {
 return this.timesheetSortDirection === 'desc' ? '↓' : '↑';
@@ -161,14 +190,52 @@ get isTableEmpty() {
 return !this.tableRows || this.tableRows.length === 0;
 }
 
-// Checks whether the row limit is exceeded.
-get isCountExceeded() {
-return this.totalCount > MAIN_MAX;
+// Total number of display units: records when ungrouped, group rows when grouped.
+get unitTotal() {
+return this._groupLevels > 0 ? this._groupRows.length : this.totalCount;
 }
 
-// Returns the row limit.
-get maxLimit() {
-return MAIN_MAX;
+// Number of display units currently rendered (50 per page, with or without grouping).
+get displayedRecordCount() {
+return Math.min(this.visibleRecordCount, this.unitTotal);
+}
+
+// Checks whether Load More has more rows to show.
+get hasMoreRecords() {
+return !this.isRetrieving && this.displayedRecordCount < this.unitTotal;
+}
+
+// Shows the record banner while loading or when there are matching records.
+get showRecordBanner() {
+return this.isRetrieving || this.totalCount > 0;
+}
+
+// Text of the yellow record banner above the table.
+get recordBannerMessage() {
+if (this.isRetrieving) {
+    return 'Loading Manager Approval records...';
+}
+
+const shown = this.displayedRecordCount;
+const total = this.unitTotal;
+const grouped = this._groupLevels > 0;
+const unit = grouped ? (total === 1 ? 'group' : 'groups') : 'records';
+const detail = grouped ? ` (${this.totalCount} records)` : '';
+const selected = this.selectedLineItemIds.length + this.selectedTimesheetIds.length;
+const selectedText = selected > 0 ? ` ${selected} selected.` : '';
+
+if (shown < total) {
+    const next = Math.min(DISPLAY_PAGE_SIZE, total - shown);
+    const prefix = shown <= DISPLAY_PAGE_SIZE ? 'Showing first' : 'Showing';
+    return `${prefix} ${shown} of ${total} ${unit}${detail}. Use Load More below to see the next ${next}.${selectedText}`;
+}
+
+return `Showing all ${total} ${unit}${detail}.${selectedText}`;
+}
+
+// Label of the Load More button while the next page is being rendered.
+get loadMoreLabel() {
+return this.isLoadingMore ? 'Loading...' : 'Load More';
 }
 
 // Returns date range options.
@@ -266,6 +333,7 @@ filterOptions,
 columnIndex: index,
 showGroupByButton:
 index < 5 &&
+!NON_GROUPABLE_COLUMN_IDS.has(col.id) &&
 (
 this.groupingIndexes.includes(index) ||
 index === this.groupingIndexes.length
@@ -290,28 +358,66 @@ get colSpan() {
 return this.orderedColumns.length + 2;
 }
 
-// Checks whether all selectable rows are selected.
+// Checks whether all selectable rows that are shown are selected.
 get isAllSelected() {
-const selectableRows = this.tableRows.filter(row => !row.hidden && !row.actioned);
+let selectable = 0;
 
-return selectableRows.length > 0 &&
-selectableRows.every(row => !!this._selectedRowMap[row.id]);
+for (const row of this.tableRows) {
+    if (row.hidden || row.actioned) {
+        continue;
+    }
 
+    selectable++;
+
+    if (!this._selectedIds.has(row.id)) {
+        return false;
+    }
 }
 
-// Loads timesheet data.
+return selectable > 0;
+}
+
+// Loads all eligible timesheet data in one call (getTimesheetData); the LWC then
+// filters, sorts and groups the complete set and shows it 50 records at a time.
 fetchData() {
+// Only the latest request is applied (e.g. when the date range changes twice quickly).
+const token = ++this._fetchToken;
+
 this.isTableLoading = true;
+this.isRetrieving = true;
+this._resetVisibleRecords();
 
 getTimesheetData({
 dateRange: this.dateRange,
 customStartDate: this.customStartDate,
-customEndDate: this.customEndDate,
-groupingIndexes: this.groupingIndexes,
-columnOrder: this.orderedColumns.map(col => col.id)
+customEndDate: this.customEndDate
 })
 
 .then(result => {
+if (token === this._fetchToken) {
+    this._applyLoadedData(result);
+}
+})
+
+.catch(error => {
+if (token === this._fetchToken) {
+    this.showToast(
+    'Error',
+    error.body ? error.body.message : error.message,
+    'error'
+    );
+}
+})
+.finally(() => {
+if (token === this._fetchToken) {
+    this.isRetrieving = false;
+    this.isTableLoading = false;
+}
+});
+}
+
+// Applies the loaded rows to the screen.
+_applyLoadedData(result) {
 // Get all Timesheet names for the Timesheet filter
 this.allTimesheetNames = Array.isArray(result.timesheetNames)
     ? result.timesheetNames
@@ -320,8 +426,12 @@ this.allTimesheetNames = Array.isArray(result.timesheetNames)
 // Parse Apex results first.
 this._rawRows = this._parseApexResult(result.rows);
 
+// Evaluated once here; the template reads it for every row.
+this._timesheetMode = this._rawRows.length > 0 &&
+    this._rawRows.every(row => row.isPartialAllowed === false);
+
 // Build distinct filter values from the loaded Manager Approval rows.
-this.allFilterValues = {};
+const filterValues = {};
 
 this.columns.forEach(col => {
     const values = new Set();
@@ -339,24 +449,47 @@ this.columns.forEach(col => {
         values.add(value);
     });
 
-    this.allFilterValues[col.id] = Array.from(values);
+    filterValues[col.id] = Array.from(values);
 });
 
-this._groupedRows = [];
+this.allFilterValues = filterValues;
 
 this._recompute();
-})
+}
 
-.catch(error => {
-this.showToast(
-'Error',
-error.body ? error.body.message : error.message,
-'error'
-);
-})
-.finally(() => {
-this.isTableLoading = false;
-});
+// Shows the first DISPLAY_PAGE_SIZE records again (after a filter, sort, grouping or reload change).
+_resetVisibleRecords() {
+this.visibleRecordCount = DISPLAY_PAGE_SIZE;
+}
+
+// Appends the next DISPLAY_PAGE_SIZE records of the already filtered and sorted set.
+handleLoadMore() {
+    if (this.isLoadingMore || this.displayedRecordCount >= this.unitTotal) {
+        return;
+    }
+
+    this.isLoadingMore = true;
+
+    // Let the button repaint ("Loading...") before the next rows are built and rendered,
+    // so the click never looks frozen.
+    requestAnimationFrame(() => {
+        setTimeout(() => {
+            this.visibleRecordCount += DISPLAY_PAGE_SIZE;
+            this._renderVisibleRows();
+            this.isLoadingMore = false;
+        }, 0);
+    });
+}
+
+// Renders the first visibleRecordCount display units (50 per page): records when ungrouped,
+// group rows when grouped. Group counts / totals / selected counts always come from the
+// complete set (_buildGroupCaches), never just from the rows shown.
+_renderVisibleRows() {
+const cols = this.orderedColumns;
+
+this.tableRows = this._groupLevels > 0
+    ? this._buildGroupedRows(this._groupRows.slice(0, this.visibleRecordCount), cols)
+    : this._buildDisplayRows(this._sortedRows.slice(0, this.visibleRecordCount), cols);
 }
 
 // Parses Apex results.
@@ -377,7 +510,8 @@ const isPartialAllowed = wrapper.isPartialAllowed === true;
 
 // Partial Allowed = TRUE: approval is at line-item level.
 if (isPartialAllowed && wrapper.lineItems && wrapper.lineItems.length > 0) {
-    wrapper.lineItems.forEach((li, lIdx) => {
+    wrapper.lineItems.forEach((rawLi, lIdx) => {
+        const li = fromOrg(rawLi);
         const typeVal = li.dbt__Type__c;
         const isAbsence = typeVal === 'Absence';
        const absenceCat =
@@ -424,13 +558,7 @@ const aName = isAbsence
             duration: dur,
             status: lineItemStatus,
             lineItemStatus: lineItemStatus,
-            statusClass: this._statusClass(lineItemStatus),
-            employeeLineItemCount: wrapper.employeeLineItemCount,
-            employeeTotalDuration: wrapper.employeeTotalDuration,
-            projectLineItemCount: wrapper.projectLineItemCount,
-            projectTotalDuration: wrapper.projectTotalDuration,
-            employeeProjectLineItemCount: wrapper.employeeProjectLineItemCount,
-            employeeProjectTotalDuration: wrapper.employeeProjectTotalDuration
+            statusClass: this._statusClass(lineItemStatus)
         });
     });
     return;
@@ -447,10 +575,9 @@ rows.push({
     isPartialAllowed: false,
     employeeName: empName,
 
-    date: wrapper.startDate && wrapper.endDate
-        ? `${wrapper.startDate} → ${wrapper.endDate}`
-        : fallbackDate,
-
+date: wrapper.timesheetPeriod
+    ? wrapper.timesheetPeriod.replace(' to ', ' - ')
+    : fallbackDate,
     projectName: wrapper.projectName || '-',
 
     activityName: wrapper.activityName || '-',
@@ -458,14 +585,7 @@ rows.push({
     duration: wrapper.duration || 0,
     status: tsStatus,
     lineItemStatus: null,
-    statusClass: this._statusClass(tsStatus),
-
-    employeeLineItemCount: wrapper.employeeLineItemCount,
-    employeeTotalDuration: wrapper.employeeTotalDuration,
-    projectLineItemCount: wrapper.projectLineItemCount,
-    projectTotalDuration: wrapper.projectTotalDuration,
-    employeeProjectLineItemCount: wrapper.employeeProjectLineItemCount,
-    employeeProjectTotalDuration: wrapper.employeeProjectTotalDuration
+    statusClass: this._statusClass(tsStatus)
 });
 });
 
@@ -589,72 +709,12 @@ filtered = filtered.filter(row => {
 
 this.totalCount = filtered.length;
 
-const capped = filtered.slice(0, MAIN_MAX);
+// Aggregate and sort the complete filtered set; the Load More display
+// limit is applied only after sorting and grouping (_renderVisibleRows).
+const sorted = filtered;
 const cols = this.orderedColumns;
-const colCache = new Array(cols.length);
-
-for (let ci = 0; ci < cols.length; ci++) {
-const col = cols[ci];
-
-if (col.isExpanded) {
-colCache[ci] = null;
-} else {
-const contextColIds = [];
-
-for (let j = 0; j < ci; j++) {
-if (cols[j] && cols[j].isExpanded) {
-    contextColIds.push(cols[j].id);
-}
-
-}
-
-const contextMap = new Map();
-
-for (const r of capped) {
-const ctxKey = this._getRowContextKey(r, contextColIds, cols);
-
-if (!contextMap.has(ctxKey)) {
-contextMap.set(ctxKey, []);
-}
-
-contextMap.get(ctxKey).push(r);
-}
-
-const valueMap = new Map();
-
-for (const [ctxKey, groupRecs] of contextMap.entries()) {
-if (col.isDuration) {
-const totalDur = groupRecs.reduce(
-(s, rec) => s + (parseFloat(rec[col.fieldName]) || 0),
-0
-);
-
-valueMap.set(ctxKey, totalDur);
-} else {
-const distinctSet = new Set(
-groupRecs
-.map(rec => rec[col.fieldName])
-.filter(v => v != null && String(v).trim() !== '')
-.map(String)
-);
-
-valueMap.set(ctxKey, distinctSet.size);
-
-}
-}
-
-colCache[ci] = {
-contextColIds,
-valueMap
-};
-}
-}
-
 const getSortVal = (r, ci) => {
 const col = cols[ci];
-const cache = colCache[ci];
-
-if (!cache) {
 const rawVal = r[col.fieldName];
 
 if (col.isDuration) {
@@ -662,12 +722,6 @@ if (col.isDuration) {
 }
 
 return rawVal != null ? String(rawVal).toLowerCase() : '';
-
-}
-
-const ctxKey = this._getRowContextKey(r, cache.contextColIds, cols);
-
-return cache.valueMap.get(ctxKey) || 0;
 };
 
 const activeCol = cols.find(c => c.id === this._activeSortColId) || cols[0];
@@ -677,7 +731,7 @@ const isTimesheetSort =
 this.isTimesheetApprovalMode &&
 this._activeSortColId === 'timesheet';
 
-capped.sort((a, b) => {
+sorted.sort((a, b) => {
 // Keep every active grouping level contiguous. The user's normal sort
 // still applies after the grouping prefix has been compared.
 if (isTimesheetSort) {
@@ -717,6 +771,15 @@ if (ga < gb) {
 if (ga > gb) {
     return groupingCol.sortDirection === 'desc' ? -1 : 1;
 }
+
+// Same display value but a different group (e.g. two employees with the
+// same name): order by the grouping token so each group stays contiguous.
+const ta = this._getGroupingToken(a, groupingCol);
+const tb = this._getGroupingToken(b, groupingCol);
+
+if (ta !== tb) {
+    return ta < tb ? -1 : 1;
+}
 }
 
 if (activeIdx >= 0) {
@@ -754,8 +817,12 @@ return col.sortDirection === 'desc' ? -1 : 1;
 return 0;
 });
 
-// Builds display rows.
-this.tableRows = this._buildDisplayRows(capped, cols);
+// Keep the complete sorted set with its group keys / totals; only the first
+// visibleRecordCount records are rendered (_renderVisibleRows).
+this._sortedRows = sorted;
+this._buildGroupCaches(sorted, cols);
+this._syncSelectedIds();
+this._renderVisibleRows();
 }
 
 // Returns the grouping token.
@@ -841,101 +908,12 @@ return numberValue
 
 }
 
-// Builds grouping summaries.
-_buildClientGroupingSummaries(data, cols, activeLevels) {
-const summaries = new Map();
 
-for (let level = 0; level < activeLevels; level++) {
-data.forEach(row => {
-    const groupKey =
-        this._getGroupingKey(
-            row,
-            cols,
-            level
-        );
 
-    if (!summaries.has(groupKey)) {
-        summaries.set(groupKey, {
-            count: 0,
-            totalDuration: 0,
-            projectIds: new Set(),
-            activityValues: new Set(),
-            statuses: new Set(),
-            minDate: null,
-            maxDate: null
-        });
-    }
-
-    const summary = summaries.get(groupKey);
-
-    summary.count += 1;
-    summary.totalDuration +=
-        parseFloat(row.duration) || 0;
-
-    if (row.projectId || row.projectName) {
-        summary.projectIds.add(
-            row.projectId || row.projectName
-        );
-    }
-
-    if (
-        row.activityName &&
-        row.activityName !== '-'
-    ) {
-        summary.activityValues.add(
-            String(row.activityName)
-        );
-    }
-
-    if (row.status) {
-        summary.statuses.add(
-            String(row.status)
-        );
-    }
-
-    const date =
-        row.date
-            ? String(row.date).substring(0, 10)
-            : null;
-
-    if (date) {
-        if (
-            !summary.minDate ||
-            date < summary.minDate
-        ) {
-            summary.minDate = date;
-        }
-
-        if (
-            !summary.maxDate ||
-            date > summary.maxDate
-        ) {
-            summary.maxDate = date;
-        }
-    }
-});
-}
-
-for (const [groupKey, summary] of summaries.entries()) {
-summaries.set(groupKey, {
-    count: summary.count,
-    totalDuration: summary.totalDuration,
-    projectCount: summary.projectIds.size,
-    minDate: summary.minDate,
-    maxDate: summary.maxDate,
-    activityCount: summary.activityValues.size,
-    statuses: Array.from(summary.statuses)
-});
-}
-
-return summaries;
-
-}
-
-// Builds group checkbox state.
-_getGroupCheckboxState(data, cols, colIndex, groupKey, groupState) {
-
-    if (!groupState.showCell) {
+// Group checkbox state of one group cell. Totals and selected counts are GLOBAL
+// (whole filtered set), not just the rows currently shown.
+_getGroupCheckboxState(totalCount, selectedCount, colIndex, groupKey, showCell) {
+    if (!showCell) {
         return {
             showGroupCheckbox: false,
             groupSelectionKey: '',
@@ -948,799 +926,473 @@ _getGroupCheckboxState(data, cols, colIndex, groupKey, groupState) {
         };
     }
 
-    const groupRecords = data.filter(record =>
-        this._getGroupingKey(record, cols, colIndex) === groupKey
-    );
-
-    const selectableRecords = groupRecords.filter(
-        record => !this._isLineItemProcessed(record)
-    );
-
-    const selectedRecords = selectableRecords.filter(
-        record => !!this._selectedRowMap[record.id]
-    );
-
-    const totalCount = selectableRecords.length;
-    const selectedCount = selectedRecords.length;
-
     return {
         showGroupCheckbox: true,
         groupSelectionKey: groupKey,
         groupSelectionLevel: colIndex,
-
-        // All selected
-        groupCheckboxChecked:
-            totalCount > 0 &&
-            selectedCount === totalCount,
-
-        // Some selected, but not all
-        groupCheckboxIndeterminate:
-            selectedCount > 0 &&
-            selectedCount < totalCount,
-
-        groupCheckboxDisabled:
-            totalCount === 0,
-
+        groupCheckboxChecked: totalCount > 0 && selectedCount === totalCount,
+        groupCheckboxIndeterminate: selectedCount > 0 && selectedCount < totalCount,
+        groupCheckboxDisabled: totalCount === 0,
         groupSelectedCount: selectedCount,
         groupTotalCount: totalCount
     };
 }
 
-// Builds display rows. Apex supplies aggregate GROUP BY summaries;
+// Selected records per group, per level, over the whole filtered set.
+_getSelectedGroupCounts(levels) {
+    const counts = [];
 
-// Builds display rows.
-_buildDisplayRows(data, cols) {
-if (!data || !data.length) {
-return [];
-}
-
-const activeLevels = Math.min(
-this.groupingIndexes
-    ? this.groupingIndexes.length
-    : 0,
-6,
-cols.length
-);
-
-const hasDurationGrouping =
-this.groupingIndexes.some(
-groupIndex =>
-cols[groupIndex] &&
-cols[groupIndex].id === 'duration'
-);
-
-const summaries =
-activeLevels > 0
-? this._buildClientGroupingSummaries(
-data,
-cols,
-activeLevels
-)
-: new Map();
-
-if (!hasDurationGrouping) {
-(this._groupedRows || []).forEach(groupedRow => {
-
-    if (!groupedRow || !groupedRow.groupKey) {
-        return;
+    for (let level = 0; level < levels; level++) {
+        counts.push(new Map());
     }
 
-    summaries.set(groupedRow.groupKey, {
-        count: Number(groupedRow.rowCount) || 0,
-        totalDuration:
-            Number(groupedRow.totalDuration) || 0,
-
-        projectCount:
-            Number(groupedRow.projectCount) || 0,
-
-        minDate:
-            groupedRow.minDate || null,
-
-        maxDate:
-            groupedRow.maxDate || null,
-
-        activityCount:
-            Number(groupedRow.activityCount) || 0,
-
-        statuses:
-            Array.isArray(groupedRow.statuses)
-                ? groupedRow.statuses
-                : []
-    });
-});
-}
-
-/*
-* Returns how many consecutive rows belong to
-* the supplied grouping level.
-*/
-const getGroupRowspan = (
-index,
-level
-) => {
-
-const currentKey =
-    this._getGroupingKey(
-        data[index],
-        cols,
-        level
-    );
-
-if (index > 0) {
-
-    const previousKey =
-        this._getGroupingKey(
-            data[index - 1],
-            cols,
-            level
-        );
-
-    if (previousKey === currentKey) {
-        return {
-            rowspan: 0,
-            showCell: false
-        };
-    }
-}
-
-let count = 1;
-
-for (
-    let next = index + 1;
-    next < data.length;
-    next++
-) {
-
-    const nextKey =
-        this._getGroupingKey(
-            data[next],
-            cols,
-            level
-        );
-
-    if (nextKey !== currentKey) {
-        break;
+    if (levels === 0 || this._selectedIds.size === 0) {
+        return counts;
     }
 
-    count++;
-}
+    this._selectedIds.forEach(id => {
+        const index = this._idToIndex.get(id);
+        const row = index === undefined ? null : this._sortedRows[index];
 
-return {
-    rowspan: count,
-    showCell: true
-};
-};
-
-return data.map((raw, index) => {
-
-const row = {
-    id:
-        raw.id ||
-        ('row_' + index),
-
-    timesheetId:
-        raw.timesheetId,
-
-    timesheetName: raw.timesheetName,
-
-    lineItemId:
-        raw.lineItemId || null,
-
-    isPartialAllowed:
-        raw.isPartialAllowed === true,
-
-    rowNum:
-        index + 1,
-
-    records: [raw],
-
-    cells: [],
-
-    hidden: false,
-
-    selected:
-        !!this._selectedRowMap[raw.id],
-
-    actioned:
-        this._isLineItemProcessed(raw)
-};
-
-cols.forEach((col, colIndex) => {
-
-    /*
-        * No grouping:
-        * every column behaves normally.
-        */
-    if (activeLevels === 0) {
-
-        row.cells.push({
-            id:
-                col.id +
-                '_' +
-                row.id,
-
-            colId:
-                col.id,
-
-            value:
-                raw[col.fieldName] != null
-                    ? String(raw[col.fieldName])
-                    : '',
-
-            summaryValue: '',
-
-            rowspan: 1,
-
-            showCell: true,
-
-            isGrouped: false,
-
-            isStatus:
-                col.id === 'status',
-
-            statusClass:
-                col.id === 'status'
-                    ? raw.statusClass
-                    : '',
-
-            statusItems:
-                col.id === 'status'
-                    ? [{
-                        label: raw.status || '',
-                        className:
-                            raw.statusClass ||
-                            this._statusClass(
-                                raw.status || ''
-                            )
-                    }]
-                    : [],
-
-            isDuration:
-                col.isDuration
-        });
-
-        return;
-    }
-
-    /*
-        * ---------------------------------------------------------
-        * GROUPED COLUMN
-        * ---------------------------------------------------------
-        *
-        * Only the first N columns are grouped.
-        *
-        * Example:
-        *
-        * 1 grouping:
-        * Employee
-        *
-        * 2 grouping:
-        * Employee -> Project
-        *
-        * 3 grouping:
-        * Employee -> Project -> Date
-        */
-    if (colIndex < activeLevels) {
-
-const level = this.groupingIndexes[colIndex];
-
-const groupKey =
-this._getGroupingKey(
-    raw,
-    cols,
-    colIndex
-);
-
-let summary = summaries.get(groupKey);
-
-if (!summary) {
-const groupedRow = (this._groupedRows || []).find(
-item =>
-item &&
-item.groupKey === groupKey
-);
-
-if (groupedRow) {
-summary = {
-    count: Number(groupedRow.rowCount) || 0,
-    totalDuration:
-        Number(groupedRow.totalDuration) || 0,
-    projectCount:
-        Number(groupedRow.projectCount) || 0,
-    minDate:
-        groupedRow.minDate || null,
-    maxDate:
-        groupedRow.maxDate || null,
-    activityCount:
-        Number(groupedRow.activityCount) || 0,
-    statuses:
-        Array.isArray(groupedRow.statuses)
-            ? groupedRow.statuses
-            : []
-};
-}
-
-}
-
-        const groupState =
-            getGroupRowspan(
-                index,
-                level
-            );
-
-        const groupCheckboxState =
-            this._getGroupCheckboxState(
-                data,
-                cols,
-                colIndex,
-                groupKey,
-                groupState
-            );
-
-        let value =
-raw[col.fieldName] != null
-? String(raw[col.fieldName])
-: '';
-
-if (
-!value &&
-col.id === 'employeeName'
-) {
-value =
-raw.employeeName ||
-raw.employeeId ||
-'';
-}
-
-if (col.isDuration) {
-value = this._formatDurationValue(raw.duration);
-}
-
-if (groupState.showCell) {
-
-value +=
-' (' +
-groupState.rowspan +
-')';
-
-}
-
-        /*
-            * Grouped cells show their own
-            * group's total duration underneath.
-            */
-        let summaryValue = '';
-
-        if (summary) {
-
-            summaryValue =
-                this._formatDurationValue(
-                    summary.totalDuration
-                )
-                ;
+        if (!row || this._isLineItemProcessed(row)) {
+            return;
         }
 
-        row.cells.push({
-            id:
-                col.id +
-                '_' +
-                row.id,
+        for (let level = 0; level < levels; level++) {
+            const keys = this._sortedKeys[level];
 
-            colId:
-                col.id,
+            if (keys) {
+                counts[level].set(keys[index], (counts[level].get(keys[index]) || 0) + 1);
+            }
+        }
+    });
 
-            value,
+    return counts;
+}
 
-            summaryValue,
+// Summary of the distinct values of a group in a column to the right of the grouped ones.
+// mode 'count': always the count ("1 Project", "2 Activities"), used when only column 0 is grouped.
+// mode 'value': the value itself when there is exactly one ("Development"), else the count.
+// mode 'list': the value, or the actual values ("Development, Testing", at most
+//              TIMESHEET_NAMES_SHOWN followed by "+N more"), used when 3 columns are grouped.
+// "-" when there is no value.
+_summaryLabel(values, one, many, mode) {
+    if (values.size === 0) {
+        return '-';
+    }
 
-            rowspan:
-                groupState.rowspan,
+    if (mode === 'count') {
+        return this._plural(values.size, one, many);
+    }
 
-            showCell:
-                groupState.showCell,
+    if (values.size === 1) {
+        return String(values.values().next().value);
+    }
 
-            isGrouped: true,
-            ...groupCheckboxState,
+    if (mode === 'list') {
+        const names = Array.from(values.values()).map(String).sort(NAME_COLLATOR.compare);
+        const rest = names.length - TIMESHEET_NAMES_SHOWN;
 
-            isStatus:
-                col.id === 'status',
+        return names.slice(0, TIMESHEET_NAMES_SHOWN).join(', ') + (rest > 0 ? ' +' + rest + ' more' : '');
+    }
 
-            statusClass:
-                col.id === 'status'
-                    ? raw.statusClass
-                    : '',
+    return this._plural(values.size, one, many);
+}
 
-            statusItems: [],
+// "1 Project" / "100 Projects".
+_plural(count, one, many) {
+    return count + ' ' + (count === 1 ? one : many);
+}
 
-            isDuration:
-                col.isDuration
-        });
+// Builds, once per _recompute and for the COMPLETE filtered + sorted set:
+//  - the group key of every record per level (nested: key of level n = key of level n-1 + token),
+//  - record count / duration per group and the selectable records per group,
+//  - the id -> index lookup,
+//  - one "group row" per deepest-level group with the summaries shown in the columns to the
+//    right of the grouped ones (distinct employees / projects / activities / statuses,
+//    date range, total duration).
+_buildGroupCaches(sorted, cols) {
+    const levels = Math.min(
+        this.groupingIndexes ? this.groupingIndexes.length : 0,
+        6,
+        cols.length
+    );
 
+    const keysByLevel = [];
+    const totals = [];
+    const stats = new Map();
+    const idToIndex = new Map();
+    const groupRows = [];
+    let current = null;
+
+    for (let level = 0; level < levels; level++) {
+        keysByLevel.push(new Array(sorted.length));
+        totals.push(new Map());
+    }
+
+    for (let i = 0; i < sorted.length; i++) {
+        const row = sorted[i];
+        idToIndex.set(row.id, i);
+
+        if (levels === 0) {
+            continue;
+        }
+
+        const selectable = !this._isLineItemProcessed(row);
+        const duration = parseFloat(row.duration) || 0;
+        const levelKeys = new Array(levels);
+        let key = '';
+
+        for (let level = 0; level < levels; level++) {
+            key += '|L' + level + ':' + this._getGroupingToken(row, cols[level]);
+            keysByLevel[level][i] = key;
+            levelKeys[level] = key;
+
+            let stat = stats.get(key);
+
+            if (!stat) {
+                stat = { count: 0, totalDuration: 0 };
+                stats.set(key, stat);
+            }
+
+            stat.count += 1;
+            stat.totalDuration += duration;
+
+            if (selectable) {
+                totals[level].set(key, (totals[level].get(key) || 0) + 1);
+            }
+        }
+
+        if (!current || current.key !== key) {
+            current = {
+                key,
+                levelKeys,
+                record: row,
+                order: groupRows.length,
+                count: 0,
+                duration: 0,
+                employees: new Map(),   // id -> name
+                projects: new Map(),    // id -> name
+                activities: new Set(),
+                statuses: new Set(),
+                timesheets: new Set(),
+                minDate: null,
+                maxDate: null
+            };
+            groupRows.push(current);
+        }
+
+        current.count += 1;
+        current.duration += duration;
+        const employeeToken = row.employeeId || row.employeeName || '';
+        const projectToken = row.projectId || row.projectName || '';
+
+        if (!current.employees.has(employeeToken)) {
+            current.employees.set(employeeToken, row.employeeName || employeeToken);
+        }
+
+        if (!current.projects.has(projectToken)) {
+            current.projects.set(projectToken, row.projectName || projectToken);
+        }
+
+        if (row.activityName && row.activityName !== '-') {
+            current.activities.add(String(row.activityName));
+        }
+
+        if (row.status) {
+            current.statuses.add(String(row.status));
+        }
+
+        if (this._timesheetMode && row.timesheetName) {
+            current.timesheets.add(String(row.timesheetName));
+        }
+
+        const date = row.date ? String(row.date).substring(0, 10) : null;
+
+        if (date) {
+            if (!current.minDate || date < current.minDate) {
+                current.minDate = date;
+            }
+
+            if (!current.maxDate || date > current.maxDate) {
+                current.maxDate = date;
+            }
+        }
+    }
+
+    this._sortedKeys = keysByLevel;
+    this._groupTotals = totals;
+    this._groupStats = stats;
+    this._idToIndex = idToIndex;
+    this._groupLevels = levels;
+    this._groupRows = groupRows;
+
+    if (levels > 0) {
+        this._sortGroupRowsBySummary(cols, levels);
+    }
+}
+
+// Value a group row has in a summarised (right-hand) column; used to sort group rows.
+_groupSummaryValue(group, colId) {
+    switch (colId) {
+        case 'employeeName': return group.employees.size;
+        case 'date': return group.minDate || '';
+        case 'projectName': return group.projects.size;
+        case 'activityName': return group.activities.size;
+        case 'duration': return group.duration;
+        case 'status': return Array.from(group.statuses).sort().join(',');
+        default: return '';
+    }
+}
+
+// Sorting by a column to the right of the grouped ones orders the group rows by that
+// column's summary. Group rows stay under their parent group (parents keep their order).
+_sortGroupRowsBySummary(cols, levels) {
+    // Only an explicit sort click reorders group rows by a summary; the default sort column must not.
+    const activeIdx = cols.findIndex(col => col.id === this._summarySortColId);
+
+    if (activeIdx < levels) {
         return;
     }
 
-    /*
-        * ---------------------------------------------------------
-        * COLUMNS TO THE RIGHT OF GROUPING
-        * ---------------------------------------------------------
-        *
-        * Column 1 grouping is special:
-        *
-        * Employee grouped
-        * -> all remaining columns show Employee summary.
-        *
-        * From Column 2 onward:
-        *
-        * Employee + Project grouped
-        * -> Date onward shows individual records.
-        *
-        * Employee + Project + Date grouped
-        * -> Activity onward shows individual records.
-        */
-    /*
-
-
-
-COLUMNS TO THE RIGHT OF GROUPING
-
-
-
-
-
-When Column 1 is grouped:
-
-
-
-Column 1 shows grouped value + count.
-
-
-
-Every remaining column shows a summary
-
-for that Column 1 group.
-
-
-
-When multiple columns are grouped:
-
-
-
-Each grouped column shows its grouped value + count.
-
-
-
-Remaining columns show summaries for the
-
-complete grouping hierarchy.
-*/
-const currentGroupLevel =
-activeLevels > 0
-? activeLevels - 1
-: -1;
-
-const currentGroupKey =
-currentGroupLevel >= 0
-? this._getGroupingKey(
-raw,
-cols,
-currentGroupLevel
-)
-: '';
-
-const currentGroupSummary =
-currentGroupKey
-? summaries.get(currentGroupKey)
-: null;
-
-const currentGroupState =
-currentGroupLevel >= 0
-? getGroupRowspan(
-index,
-currentGroupLevel
-)
-: {
-rowspan: 1,
-showCell: true
-};
-
-/*
-
-
-
-SUMMARY FOR COLUMNS AFTER GROUPING
-
-
-
-*/
-if (activeLevels == 1) {
-let summaryValue = '';
-
-/*
-* Employee summary.
-*
-* Shows Employee Name (count) within
-* the current parent grouping.
-*/
-if (col.id === 'employeeName') {
-const employeeToken =
-    this._getGroupingToken(
-        raw,
-        col
-    );
-
-let employeeCount = 0;
-
-for (const record of data) {
-    const recordGroupKey =
-        this._getGroupingKey(
-            record,
-            cols,
-            currentGroupLevel
-        );
-
-    if (
-        recordGroupKey !==
-        currentGroupKey
-    ) {
-        continue;
-    }
-
-    const recordEmployeeToken =
-        this._getGroupingToken(
-            record,
-            col
-        );
-
-    if (
-        recordEmployeeToken ===
-        employeeToken
-    ) {
-        employeeCount++;
-    }
-}
-
-summaryValue =
-    (raw.employeeName ||
-        raw.employeeId ||
-        '') +
-    ' (' +
-    employeeCount +
-    ')';
-}
-
-/*
-* Project summary.
-*/
-else if (
-col.id === 'projectName' &&
-currentGroupSummary
-) {
-summaryValue =
-    currentGroupSummary.projectCount +
-    ' Projects';
-}
-
-/*
-* Date summary.
-*/
-else if (
-col.id === 'date' &&
-currentGroupSummary
-) {
-if (
-    currentGroupSummary.minDate &&
-    currentGroupSummary.maxDate
-) {
-    summaryValue =
-        currentGroupSummary.minDate +
-        ' → ' +
-        currentGroupSummary.maxDate;
-} else if (
-    currentGroupSummary.minDate
-) {
-    summaryValue =
-        currentGroupSummary.minDate;
-}
-}
-
-/*
-* Activity summary.
-*/
-else if (
-col.id === 'activityName' &&
-currentGroupSummary
-) {
-summaryValue =
-    currentGroupSummary.activityCount +
-    ' Activities';
-}
-
-/*
-* Duration summary.
-*/
-else if (
-col.id === 'duration' &&
-currentGroupSummary
-) {
-summaryValue =
-    this._formatDurationValue(
-        currentGroupSummary.totalDuration
-    ) +
-    ' Hours';
-}
-
-/*
-* Status summary.
-*/
-else if (
-col.id === 'status' &&
-currentGroupSummary
-) {
-const statuses =
-    Array.isArray(
-        currentGroupSummary.statuses
-    )
-        ? currentGroupSummary.statuses
-        : [];
-
-const statusItems =
-    statuses.map(status => ({
-        label: status,
-        className:
-            this._statusClass(
-                status
-            )
-    }));
-
-row.cells.push({
-    id:
-        col.id +
-        '_' +
-        row.id,
-
-    colId:
-        col.id,
-
-    value: '',
-
-    summaryValue: '',
-
-    rowspan:
-        currentGroupState.rowspan,
-
-    showCell:
-        currentGroupState.showCell,
-
-    isGrouped: false,
-
-    isStatus: true,
-
-    statusClass:
-        raw.statusClass || '',
-
-    statusItems,
-
-    isDuration:
-        col.isDuration
-});
-
-return;
-}
-
-row.cells.push({
-id:
-    col.id +
-    '_' +
-    row.id,
-
-colId:
-    col.id,
-
-value: summaryValue,
-
-summaryValue: '',
-
-rowspan:
-    currentGroupState.rowspan,
-
-showCell:
-    currentGroupState.showCell,
-
-isGrouped: false,
-
-isStatus: false,
-
-statusClass: '',
-
-statusItems: null,
-
-isDuration:
-    col.isDuration
-});
-
-return;
-
-}
-/*
-* ---------------------------------------------------------
-* DETAIL COLUMN AFTER 2+ GROUPING LEVELS
-* ---------------------------------------------------------
-*
-* These columns must NOT be merged.
-*
-* They remain individual line-item rows.
-*/
-let value =
-raw[col.fieldName] != null
-? String(raw[col.fieldName])
-: '';
-
-    /*
-        * Duration keeps the existing value.
-        */
-    if (
-        col.id === 'duration' &&
-        raw.duration != null
-    ) {
-
-        value =
-            this._formatDurationValue(
-                raw.duration
-            );
-    }
-
-    /*
-        * Status remains an individual status pill.
-        */
-    const statusItems =
-        col.id === 'status'
-            ? [{
-                label: raw.status || '',
-                className:
-                    raw.statusClass ||
-                    this._statusClass(
-                        raw.status || ''
-                    )
-            }]
-            : [];
-
-    row.cells.push({
-        id:
-            col.id +
-            '_' +
-            row.id,
-
-        colId:
-            col.id,
-
-        value,
-
-        summaryValue: '',
-
-        rowspan: 1,
-
-        showCell: true,
-
-        isGrouped: false,
-
-        isStatus:
-            col.id === 'status',
-
-        statusClass:
-            col.id === 'status'
-                ? raw.statusClass
-                : '',
-
-        statusItems,
-
-        isDuration:
-            col.isDuration
+    const col = cols[activeIdx];
+    const direction = col.sortDirection === 'desc' ? -1 : 1;
+    const parentLevel = levels - 2;
+    const parentRank = new Map();
+
+    this._groupRows.forEach(group => {
+        if (parentLevel >= 0 && !parentRank.has(group.levelKeys[parentLevel])) {
+            parentRank.set(group.levelKeys[parentLevel], parentRank.size);
+        }
     });
-});
 
-return row;
-});
+    const rank = group => (parentLevel >= 0 ? parentRank.get(group.levelKeys[parentLevel]) : 0);
 
+    this._groupRows.sort((a, b) => {
+        const rankA = rank(a);
+        const rankB = rank(b);
+
+        if (rankA !== rankB) {
+            return rankA - rankB;
+        }
+
+        const valueA = this._groupSummaryValue(a, col.id);
+        const valueB = this._groupSummaryValue(b, col.id);
+
+        if (valueA < valueB) {
+            return -direction;
+        }
+
+        if (valueA > valueB) {
+            return direction;
+        }
+
+        return a.order - b.order;
+    });
+}
+
+// Ungrouped view: one row per record (50 per page).
+_buildDisplayRows(data, cols) {
+    if (!data || !data.length) {
+        return [];
+    }
+
+    return data.map((raw, index) => {
+        const row = {
+            id: raw.id || ('row_' + index),
+            timesheetId: raw.timesheetId,
+            timesheetName: raw.timesheetName,
+            lineItemId: raw.lineItemId || null,
+            isPartialAllowed: raw.isPartialAllowed === true,
+            rowNum: index + 1,
+            records: [raw],
+            cells: [],
+            hidden: false,
+            selected: this._selectedIds.has(raw.id),
+            actioned: this._isLineItemProcessed(raw)
+        };
+
+        cols.forEach(col => {
+            const isStatus = col.id === 'status';
+
+            row.cells.push({
+                id: col.id + '_' + row.id,
+                colId: col.id,
+                value: raw[col.fieldName] != null ? String(raw[col.fieldName]) : '',
+                summaryValue: '',
+                rowspan: 1,
+                showCell: true,
+                isGrouped: false,
+                isStatus,
+                statusClass: isStatus ? raw.statusClass : '',
+                isDuration: col.isDuration
+            });
+        });
+
+        return row;
+    });
+}
+
+// Grouped view: one row per deepest-level group (50 group rows per page).
+//  - Grouped columns (the first N): one merged cell per group at every level, with the group
+//    checkbox, "(records in the group)" and "x of y selected".
+//  - Columns to the right: a summary of ALL records of the group
+//    (e.g. "100 Employees", "100 Projects", "1 Activity", "2026-09-14 → 2026-11-27", "800 Hours").
+_buildGroupedRows(groups, cols) {
+    if (!groups || !groups.length) {
+        return [];
+    }
+
+    const levels = this._groupLevels;
+    const deepest = levels - 1;
+    const count = groups.length;
+    const runLengths = [];
+
+    for (let level = 0; level < levels; level++) {
+        const run = new Array(count);
+
+        for (let i = count - 1; i >= 0; i--) {
+            run[i] =
+                i + 1 < count && groups[i + 1].levelKeys[level] === groups[i].levelKeys[level]
+                    ? run[i + 1] + 1
+                    : 1;
+        }
+
+        runLengths.push(run);
+    }
+
+    const selectedCounts = this._getSelectedGroupCounts(levels);
+
+    // 1 grouped column: counts; 2: the value when single, else the count; 3: the actual values.
+    const summaryMode = levels === 1 ? 'count' : (levels >= 3 ? 'list' : 'value');
+
+    return groups.map((group, index) => {
+        const record = group.record;
+        const deepKey = group.levelKeys[deepest];
+        const deepTotal = this._groupTotals[deepest].get(deepKey) || 0;
+        const deepSelected = selectedCounts[deepest].get(deepKey) || 0;
+        // Timesheet column (not a grouped column): list the group's timesheet names.
+        const allNames = group.timesheets.size > 0
+            ? Array.from(group.timesheets).sort(NAME_COLLATOR.compare)
+            : [];
+        const hiddenNames = Math.max(0, allNames.length - TIMESHEET_NAMES_SHOWN);
+
+        const row = {
+            id: group.key,
+            timesheetId: record.timesheetId,
+            // One-line text (works with a template that only shows row.timesheetName).
+            timesheetName: allNames.length > 0
+                ? allNames.slice(0, TIMESHEET_NAMES_SHOWN).join(', ') + (hiddenNames > 0 ? ' +' + hiddenNames + ' more' : '')
+                : '',
+            timesheetNames: allNames.length > 0
+                ? allNames.slice(0, TIMESHEET_NAMES_SHOWN).map(name => ({ name }))
+                : null,
+            timesheetMore: hiddenNames > 0 ? '+' + hiddenNames + ' more' : '',
+            timesheetTitle: hiddenNames > 0 ? allNames.join(', ') : '',
+            lineItemId: null,
+            isPartialAllowed: record.isPartialAllowed === true,
+            rowNum: index + 1,
+            records: [record],
+            cells: [],
+            hidden: false,
+            selected: deepTotal > 0 && deepSelected === deepTotal,
+            actioned: deepTotal === 0
+        };
+
+        cols.forEach((col, colIndex) => {
+            const isStatus = col.id === 'status';
+            const cellId = col.id + '_' + row.id;
+
+            // Grouped column.
+            if (colIndex < levels) {
+                const groupKey = group.levelKeys[colIndex];
+                const showCell = index === 0 || groups[index - 1].levelKeys[colIndex] !== groupKey;
+                const rowspan = showCell ? runLengths[colIndex][index] : 0;
+                let value = record[col.fieldName] != null ? String(record[col.fieldName]) : '';
+
+                if (!value && col.id === 'employeeName') {
+                    value = record.employeeName || record.employeeId || '';
+                }
+
+                if (showCell) {
+                    const stat = this._groupStats.get(groupKey);
+                    value += ' (' + (stat ? stat.count : group.count) + ')';
+                }
+
+                const total = this._groupTotals[colIndex].get(groupKey) || 0;
+                const selected = selectedCounts[colIndex].get(groupKey) || 0;
+
+                row.cells.push(Object.assign({
+                    id: cellId,
+                    colId: col.id,
+                    value,
+                    summaryValue: '',
+                    rowspan,
+                    showCell,
+                    isGrouped: true,
+                    isStatus,
+                    statusClass: '',
+                    isDuration: col.isDuration
+                }, this._getGroupCheckboxState(total, selected, colIndex, groupKey, showCell)));
+                return;
+            }
+
+            // Column to the right of the grouped ones: summary of the whole group.
+            let value = '';
+            let statusItems = null;
+
+            switch (col.id) {
+                case 'employeeName':
+                    value = this._summaryLabel(group.employees, 'Employee', 'Employees', summaryMode);
+                    break;
+                case 'projectName':
+                    value = this._summaryLabel(group.projects, 'Project', 'Projects', summaryMode);
+                    break;
+                case 'activityName':
+                    value = this._summaryLabel(group.activities, 'Activity', 'Activities', summaryMode);
+                    break;
+                case 'date':
+                    value = !group.minDate
+                        ? ''
+                        : (group.minDate === group.maxDate
+                            ? group.minDate
+                            : group.minDate + ' → ' + group.maxDate);
+                    break;
+                case 'duration': {
+                    const hours = this._formatDurationValue(group.duration);
+                    value = hours + (hours === '1' ? ' Hour' : ' Hours');
+                    break;
+                }
+                case 'status':
+                    statusItems = Array.from(group.statuses).sort().map(status => ({
+                        label: status,
+                        className: this._statusClass(status)
+                    }));
+                    if (statusItems.length === 0) {
+                        statusItems = null;
+                    }
+                    break;
+                default:
+                    break;
+            }
+
+            row.cells.push({
+                id: cellId,
+                colId: col.id,
+                value,
+                summaryValue: '',
+                rowspan: 1,
+                showCell: true,
+                isGrouped: false,
+                isStatus,
+                statusClass: '',
+                statusItems,
+                isDuration: col.isDuration
+            });
+        });
+
+        return row;
+    });
 }
 
 // Handles column sorting.
@@ -1760,11 +1412,13 @@ this.timesheetSortDirection =
         ? 'desc'
         : 'asc';
 
+this._resetVisibleRecords();
 this._recompute();
 return;
 }
 
 this._activeSortColId = colId;
+this._summarySortColId = colId;
 
 this.columns = this.columns.map(col => {
 if (col.id === colId) {
@@ -1781,6 +1435,7 @@ return col;
 });
 
 // Recomputes table rows.
+this._resetVisibleRecords();
 this._recompute();
 }
 // Handles column grouping.
@@ -1805,9 +1460,13 @@ return;
 }
 
 const currentLength = this.groupingIndexes.length;
+const column = this.orderedColumns[columnIndex];
 
-// Only the next column can be newly grouped.
+// Only the next column can be newly grouped, and never Duration or Activity.
 if (columnIndex === currentLength) {
+if (!column || NON_GROUPABLE_COLUMN_IDS.has(column.id)) {
+    return;
+}
 this.groupingIndexes = [
     ...this.groupingIndexes,
     columnIndex
@@ -1824,7 +1483,9 @@ this.groupingIndexes = Array.from(
 return;
 }
 
-this.fetchData();
+// Grouping is done in the browser on the rows already loaded.
+this._resetVisibleRecords();
+this._recompute();
 
 }
 
@@ -1874,6 +1535,7 @@ nextMap[colId] = null;
 this._columnFilterSelections = nextMap;
 
 // Recomputes table rows.
+this._resetVisibleRecords();
 this._recompute();
 
 }
@@ -1889,6 +1551,7 @@ nextMap[colId] = new Set();
 this._columnFilterSelections = nextMap;
 
 // Recomputes table rows.
+this._resetVisibleRecords();
 this._recompute();
 
 }
@@ -1954,6 +1617,7 @@ currentSet.size === allDistinct.size
 this._columnFilterSelections = nextMap;
 
 // Recomputes table rows.
+this._resetVisibleRecords();
 this._recompute();
 }
 handleTimesheetFilterToggle(event) {
@@ -1975,6 +1639,7 @@ event.stopPropagation();
 this.timesheetFilterSelections = null;
 this.isTimesheetFilterOpen = true;
 
+this._resetVisibleRecords();
 this._recompute();
 }
 
@@ -1984,6 +1649,7 @@ event.stopPropagation();
 this.timesheetFilterSelections = new Set();
 this.isTimesheetFilterOpen = true;
 
+this._resetVisibleRecords();
 this._recompute();
 }
 
@@ -2022,6 +1688,7 @@ this.timesheetFilterSelections =
         ? null
         : currentSet;
 
+this._resetVisibleRecords();
 this._recompute();
 }
 
@@ -2035,6 +1702,7 @@ this.timesheetSortDirection =
         ? 'desc'
         : 'asc';
 
+this._resetVisibleRecords();
 this._recompute();
 }
 
@@ -2181,16 +1849,9 @@ handleColDrop(event) {
 
     this._resetColumnDrag();
 
-    // Refresh grouping summaries when grouped columns are swapped.
-    if (
-        groupedCount > 0 &&
-        sourceIndex < groupedCount &&
-        targetIndex < groupedCount
-    ) {
-        this.fetchData();
-    } else {
-        this._recompute();
-    }
+    // Grouping summaries are rebuilt in the browser.
+    this._resetVisibleRecords();
+    this._recompute();
 }
 
 
@@ -2220,188 +1881,154 @@ this._dragColId = null;
 this._dragTarget = null;
 }
 renderedCallback() {
-    const checkboxes = this.template.querySelectorAll(
-        'input.tli-col-checkbox[data-group-key]'
-    );
+    if (this.groupingIndexes.length === 0) {
+        return;
+    }
 
-    checkboxes.forEach(checkbox => {
-        checkbox.indeterminate =
-            checkbox.dataset.indeterminate === 'true';
-    });
+    // "indeterminate" can only be set from JS; touch a checkbox only when its state differs.
+    this.template
+        .querySelectorAll('input.tli-col-checkbox[data-group-key]')
+        .forEach(checkbox => {
+            const indeterminate = checkbox.dataset.indeterminate === 'true';
+
+            if (checkbox.indeterminate !== indeterminate) {
+                checkbox.indeterminate = indeterminate;
+            }
+        });
 }
 
-// Handles row selection.
+// Handles row selection (ungrouped view).
 handleRowSelect(event) {
-const rowId = event.target.dataset.id;
-const checked = event.target.checked;
+    const rowId = event.target.dataset.id;
+    const checked = event.target.checked;
 
-const selectedRow = this.tableRows.find(
-row => row.id === rowId
-);
+    const rowIndex = this.tableRows.findIndex(row => row.id === rowId);
 
-if (!selectedRow) {
-return;
-}
+    if (rowIndex === -1) {
+        return;
+    }
 
-if (selectedRow.actioned) {
-event.target.checked = false;
-return;
-}
+    if (this.tableRows[rowIndex].actioned) {
+        event.target.checked = false;
+        return;
+    }
 
-this._selectedRowMap = {
-...this._selectedRowMap,
-[rowId]: checked
-};
+    if (checked) {
+        this._selectedIds.add(rowId);
+    } else {
+        this._selectedIds.delete(rowId);
+    }
 
-this.tableRows = this.tableRows.map(row => {
-if (row.id === rowId) {
-return {
-...row,
-selected: checked
-};
-}
+    // Only the clicked row changes, so only that row object is replaced.
+    const rows = this.tableRows.slice();
+    rows[rowIndex] = { ...rows[rowIndex], selected: checked };
+    this.tableRows = rows;
 
-return row;
-});
+    this._syncSelectedIds();
 
-// Syncs selected IDs.
-this._syncSelectedIds();
-
-// Refreshes group checkbox state.
-this._recompute();
-// Restore selected state after recompute.
-this.tableRows = this.tableRows.map(row => ({
-...row,
-selected: !!this._selectedRowMap[row.id]
-}));
-
+    // Group checkbox counts only exist while grouped.
+    if (this.groupingIndexes.length > 0) {
+        this._renderVisibleRows();
+    }
 }
 
 // Handles group selection.
 handleGroupSelect(event) {
-event.stopPropagation();
+    event.stopPropagation();
 
-const groupKey = event.currentTarget.dataset.groupKey;
-const groupLevel = Number(event.currentTarget.dataset.groupLevel);
-const checked = event.target.checked;
+    const groupKey = event.currentTarget.dataset.groupKey;
+    const groupLevel = Number(event.currentTarget.dataset.groupLevel);
+    const checked = event.target.checked;
 
-
-if (!groupKey || Number.isNaN(groupLevel)) {
-return;
-}
-
-this._applyGroupSelection(groupKey, groupLevel, checked);
-
-}
-
-// Applies selection to all line items in a group.
-_applyGroupSelection(groupKey, groupLevel, checked) {
-const cols = this.orderedColumns;
-const groupRecords = this._rawRows
-.filter(record =>
-record &&
-!this._isLineItemProcessed(record) &&
-this._getGroupingKey(record, cols, groupLevel) === groupKey
-);
-
-const groupRecordIds = new Set(
-groupRecords.map(record => record.id)
-);
-
-
-
-groupRecords.forEach(record => {
-if (checked) {
-    this._selectedRowMap[record.id] = true;
-} else {
-    delete this._selectedRowMap[record.id];
-}
-});
-
-this.tableRows = this.tableRows.map(row => {
-const record = row.records && row.records[0];
-
-if (record && groupRecordIds.has(record.id)) {
-    return {
-        ...row,
-        selected: checked
-    };
-}
-
-return row;
-});
-
-this._syncSelectedIds();
-this._recompute();
-
-}
-
-// Handles select-all.
-handleSelectAll(event) {
-const checked = event.target.checked;
-const newMap = {};
-
-this.tableRows
-.filter(row => !row.hidden && !row.actioned)
-.forEach(row => {
-newMap[row.id] = checked;
-});
-
-this._selectedRowMap = newMap;
-
-this.tableRows = this.tableRows.map(row => {
-if (row.actioned) {
-return { ...row, selected: false };
-}
-
-return { ...row, selected: checked };
-});
-
-// Syncs selected IDs.
-this._syncSelectedIds();
-
-// Refreshes group checkbox state.
-this._recompute();
-}
-
-// Syncs selected IDs.
-_syncSelectedIds() {
-const selectedRows = this.tableRows.filter(
-row =>
-!row.hidden &&
-!row.actioned &&
-this._selectedRowMap[row.id]
-);
-
-const lineItemSet = new Set();
-const timesheetSet = new Set();
-
-selectedRows.forEach(row => {
-if (row.isPartialAllowed === false) {
-    if (row.timesheetId) {
-        timesheetSet.add(row.timesheetId);
+    if (!groupKey || Number.isNaN(groupLevel)) {
+        return;
     }
-} else if (row.lineItemId && !this._processedRowIds.has(row.lineItemId)) {
-    lineItemSet.add(row.lineItemId);
+
+    this._applyGroupSelection(groupKey, groupLevel, checked);
 }
-});
 
-this.selectedLineItemIds = Array.from(lineItemSet);
-this.selectedTimesheetIds = Array.from(timesheetSet);
+// Selects / deselects EVERY record of a group (also the ones not loaded yet by Load More),
+// so the "x of y selected" text, the (y) in the label and what Approve / Reject act on all agree.
+_applyGroupSelection(groupKey, groupLevel, checked) {
+    const keys = this._sortedKeys[groupLevel];
 
+    if (!keys) {
+        return;
+    }
+
+    for (let i = 0; i < keys.length; i++) {
+        if (keys[i] !== groupKey) {
+            continue;
+        }
+
+        const record = this._sortedRows[i];
+
+        if (!record || this._isLineItemProcessed(record)) {
+            continue;
+        }
+
+        if (checked) {
+            this._selectedIds.add(record.id);
+        } else {
+            this._selectedIds.delete(record.id);
+        }
+    }
+
+    this._syncSelectedIds();
+    this._renderVisibleRows();
+}
+
+// Handles select-all (the rows currently shown).
+handleSelectAll(event) {
+    const checked = event.target.checked;
+
+    this._selectedIds.clear();
+
+    if (checked) {
+        this.tableRows.forEach(row => {
+            if (!row.hidden && !row.actioned) {
+                this._selectedIds.add(row.id);
+            }
+        });
+    }
+
+    this._syncSelectedIds();
+    this._renderVisibleRows();
+}
+
+// Derives the ids sent to Apex from the selection, limited to records that are
+// in the current filtered set (a record hidden by a filter is never approved / rejected).
+_syncSelectedIds() {
+    const lineItemSet = new Set();
+    const timesheetSet = new Set();
+
+    this._selectedIds.forEach(id => {
+        const index = this._idToIndex.get(id);
+        const row = index === undefined ? null : this._sortedRows[index];
+
+        if (!row || this._isLineItemProcessed(row)) {
+            return;
+        }
+
+        if (row.isPartialAllowed === false) {
+            if (row.timesheetId) {
+                timesheetSet.add(row.timesheetId);
+            }
+        } else if (row.lineItemId) {
+            lineItemSet.add(row.lineItemId);
+        }
+    });
+
+    this.selectedLineItemIds = Array.from(lineItemSet);
+    this.selectedTimesheetIds = Array.from(timesheetSet);
 }
 
 // Clears row selection.
 _clearSelection() {
-this._selectedRowMap = {};
-this.selectedLineItemIds = [];
-this.selectedTimesheetIds = [];
-
-this.tableRows = this.tableRows.map(row => ({
-...row,
-selected: false
-}));
-
+    this._selectedIds.clear();
+    this.selectedLineItemIds = [];
+    this.selectedTimesheetIds = [];
+    this._renderVisibleRows();
 }
 
 // Handles custom date changes.
@@ -2452,6 +2079,7 @@ if (this.dateRange !== 'Custom') {
 handleStatusFilterChange(event) {
 this.statusFilter = event.detail.value;
 // Recomputes table rows.
+this._resetVisibleRecords();
 this._recompute();
 }
 
@@ -2459,6 +2087,7 @@ this._recompute();
 handleEmployeeSearchChange(event) {
 this.employeeSearch = event.target.value;
 // Recomputes table rows.
+this._resetVisibleRecords();
 this._recompute();
 }
 
@@ -2466,6 +2095,7 @@ this._recompute();
 handleProjectFilterChange(event) {
 this.projectFilter = event.detail.value;
 // Recomputes table rows.
+this._resetVisibleRecords();
 this._recompute();
 }
 
@@ -2529,238 +2159,76 @@ if (selectedLineItems.length !== allLineItems.length) {
 return true;
 
 }
-handleApproveMouseDown() {
-console.log('🔥 APPROVE MOUSEDOWN FIRED');
-}
+// Kept only because the existing template still binds onmousedown to it.
+handleApproveMouseDown() {}
 
-// Approves selected line items.
-// Approves selected line items or timesheets.
+// Approves the selected line items and/or timesheets.
 handleApprove() {
-
-console.log('========== APPROVE CLICKED ==========');
-
-console.log(
-    '[Approve] isNoSelection:',
-    this.isNoSelection
-);
-
-
-console.log(
-    '[Approve] selectedLineItemIds:',
-    JSON.stringify(this.selectedLineItemIds)
-);
-
-console.log(
-    '[Approve] selectedTimesheetIds:',
-    JSON.stringify(this.selectedTimesheetIds)
-);
-
-console.log(
-    '[Approve] tableRows:',
-    JSON.stringify(this.tableRows)
-);
-
-console.log(
-    '[Approve] selectedRowMap:',
-    JSON.stringify(this._selectedRowMap)
-);
-
-if (this.isNoSelection) {
-
-    console.warn(
-        '[Approve] STOPPED - No records selected'
-    );
-
-    this.showToast(
-        'Warning',
-        'Please select at least one record to approve.',
-        'warning'
-    );
-
-    return;
-}
-
-const lineItemIds = [...this.selectedLineItemIds];
-const timesheetIds = [...this.selectedTimesheetIds];
-
-console.log(
-    '[Approve] lineItemIds:',
-    JSON.stringify(lineItemIds)
-);
-
-console.log(
-    '[Approve] timesheetIds:',
-    JSON.stringify(timesheetIds)
-);
-
-const requests = [];
-
-// Partial Allowed = TRUE
-if (lineItemIds.length > 0) {
-
-    console.log(
-        '[Approve] Calling approveLineItems Apex...'
-    );
-
-    requests.push(
-        approveLineItems({ lineItemIds })
-            .then(result => {
-
-                console.log(
-                    '[Approve] approveLineItems RESULT:',
-                    result
-                );
-
-                if (result && result.startsWith('Error:')) {
-                    console.error(
-                        '[Approve] approveLineItems ERROR:',
-                        result
-                    );
-
-                    throw new Error(result);
-                }
-
-                lineItemIds.forEach(id => {
-                    this._processedRowIds.add(id);
-                });
-
-                console.log(
-                    '[Approve] Line items processed:',
-                    JSON.stringify(lineItemIds)
-                );
-            })
-            .catch(error => {
-
-                console.error(
-                    '[Approve] approveLineItems CATCH:',
-                    error
-                );
-
-                throw error;
-            })
-    );
-}
-
-// Partial Allowed = FALSE
-if (timesheetIds.length > 0) {
-
-    console.log(
-        '[Approve] Calling approveTimesheets Apex...'
-    );
-
-    requests.push(
-        approveTimesheets({ timesheetIds })
-            .then(result => {
-
-                console.log(
-                    '[Approve] approveTimesheets RESULT:',
-                    result
-                );
-
-                if (result && result.startsWith('Error:')) {
-                    console.error(
-                        '[Approve] approveTimesheets ERROR:',
-                        result
-                    );
-
-                    throw new Error(result);
-                }
-
-                timesheetIds.forEach(id => {
-                    this._processedRowIds.add(id);
-                });
-
-                console.log(
-                    '[Approve] Timesheets processed:',
-                    JSON.stringify(timesheetIds)
-                );
-            })
-            .catch(error => {
-
-                console.error(
-                    '[Approve] approveTimesheets CATCH:',
-                    error
-                );
-
-                throw error;
-            })
-    );
-}
-
-console.log(
-    '[Approve] Number of Apex requests:',
-    requests.length
-);
-
-if (requests.length === 0) {
-
-    console.error(
-        '[Approve] NO APEX REQUEST CREATED'
-    );
-
-    this.showToast(
-        'Error',
-        'No valid records found for approval.',
-        'error'
-    );
-
-    return;
-}
-
-Promise.all(requests)
-    .then(() => {
-
-        console.log(
-            '[Approve] ALL APPROVAL REQUESTS SUCCESSFUL'
-        );
-
-        console.log(
-            '[Approve] Clearing selection...'
-        );
-
-        this._clearSelection();
-
+    if (this.isNoSelection) {
         this.showToast(
-            'Success',
-            'Selected records approved successfully.',
-            'success'
+            'Warning',
+            'Please select at least one record to approve.',
+            'warning'
         );
+        return;
+    }
 
-        console.log(
-            '[Approve] Refreshing data...'
+    const lineItemIds = [...this.selectedLineItemIds];
+    const timesheetIds = [...this.selectedTimesheetIds];
+    const requests = [];
+
+    // Partial Allowed = TRUE: approval at line-item level.
+    if (lineItemIds.length > 0) {
+        requests.push(
+            approveLineItems({ lineItemIds }).then(result => {
+                if (result && result.startsWith('Error:')) {
+                    throw new Error(result);
+                }
+                lineItemIds.forEach(id => this._processedRowIds.add(id));
+            })
         );
+    }
 
-        this.fetchData();
-    })
-    .catch(error => {
-
-        console.error(
-            '[Approve] PROMISE.ALL ERROR:',
-            error
+    // Partial Allowed = FALSE: approval at timesheet level.
+    if (timesheetIds.length > 0) {
+        requests.push(
+            approveTimesheets({ timesheetIds }).then(result => {
+                if (result && result.startsWith('Error:')) {
+                    throw new Error(result);
+                }
+                timesheetIds.forEach(id => this._processedRowIds.add(id));
+            })
         );
+    }
 
-        console.error(
-            '[Approve] Error body:',
-            error?.body
-        );
-
-        console.error(
-            '[Approve] Error message:',
-            error?.body?.message || error?.message
-        );
-
+    if (requests.length === 0) {
         this.showToast(
             'Error',
-            error?.body?.message ||
-            error?.message ||
-            'Approval failed.',
+            'No valid records found for approval.',
             'error'
         );
-    });
+        return;
+    }
 
-console.log(
-    '========== APPROVE FLOW STARTED =========='
-);
+    Promise.all(requests)
+        .then(() => {
+            this._clearSelection();
+            this.showToast(
+                'Success',
+                'Selected records approved successfully.',
+                'success'
+            );
+            this.fetchData();
+        })
+        .catch(error => {
+            this.showToast(
+                'Error',
+                (error && error.body && error.body.message) ||
+                (error && error.message) ||
+                'Approval failed.',
+                'error'
+            );
+        });
 }
 
 // Opens the rejection dialog.
@@ -2824,7 +2292,7 @@ requests.push(
 
 if (timesheetIds.length > 0) {
 requests.push(
-    rejectTimesheets({ timesheetIds })
+    rejectTimesheets({ timesheetIds, rejectionNotes })
         .then(result => {
             if (result && result.startsWith('Error:')) {
                 throw new Error(result);

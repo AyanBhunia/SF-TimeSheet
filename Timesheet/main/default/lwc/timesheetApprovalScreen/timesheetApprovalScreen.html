@@ -140,6 +140,7 @@
     <button
         class="tli-refresh-btn"
         onclick={fetchData}
+        disabled={isRetrieving}
         title="Refresh">
         <lightning-icon
         icon-name="utility:refresh"
@@ -164,7 +165,6 @@
     class="tli-approve-btn"
     onclick={handleApprove}
     disabled={isNoSelection}
-    onmousedown={handleApproveMouseDown}
     title="Approve selected records">
     <span class="tli-action-icon">✓</span>
     <span>Approve</span>
@@ -174,9 +174,9 @@
 </div>
 </div>
 
-<!-- Large-Dataset Banner -->
-<template if:true={isCountExceeded}>
-    <div class="tli-sticky-banner" role="alert">
+<!-- Record count / Load More banner -->
+<template if:true={showRecordBanner}>
+    <div class="tli-sticky-banner" role="status">
         <lightning-icon
         icon-name="utility:info"
         size="x-small"
@@ -184,7 +184,7 @@
     </lightning-icon>
 
     <span>
-        Showing first {maxLimit} of {totalCount} records.
+        {recordBannerMessage}
     </span>
 </div>
 </template>
@@ -534,10 +534,20 @@
                             </template>
                             <!-- Timesheet column -->
                              <template if:true={isTimesheetApprovalMode}>
-    <td class="tli-td">
-        <span class="tli-cell-text">
-            {row.timesheetName}
-        </span>
+    <td class="tli-td" title={row.timesheetTitle}>
+        <template if:true={row.timesheetNames}>
+            <template for:each={row.timesheetNames} for:item="ts">
+                <div key={ts.name} class="tli-cell-text">{ts.name}</div>
+            </template>
+            <template if:true={row.timesheetMore}>
+                <div class="tli-timesheet-more">{row.timesheetMore}</div>
+            </template>
+        </template>
+        <template if:false={row.timesheetNames}>
+            <span class="tli-cell-text">
+                {row.timesheetName}
+            </span>
+        </template>
     </td>
 </template>
 
@@ -552,8 +562,7 @@
                                     <td
                                         key={cell.id}
                                         class="tli-td"
-                                        rowspan={cell.rowspan}
-                                        data-rowspan={cell.rowspan}>
+                                        rowspan={cell.rowspan}>
 
                                         <!-- Grouped cell -->
                                         <template if:true={cell.isGrouped}>
@@ -589,31 +598,26 @@
                                         <!-- Normal line-item cell -->
                                         <template if:false={cell.isGrouped}>
 
-                                            <!-- Status -->
-                                            <!-- Status -->
-<template if:true={cell.isStatus}>
+                                            <!-- Status: one pill per record, or one per distinct status of a group -->
+                                            <template if:true={cell.isStatus}>
+                                                <template if:true={cell.statusItems}>
+                                                    <template
+                                                        for:each={cell.statusItems}
+                                                        for:item="statusItem">
+                                                        <span
+                                                            key={statusItem.label}
+                                                            class={statusItem.className}>
+                                                            {statusItem.label}
+                                                        </span>
+                                                    </template>
+                                                </template>
 
-    <template if:true={cell.statusItems}>
-        <template
-            for:each={cell.statusItems}
-            for:item="statusItem">
-
-            <span
-                key={statusItem.label}
-                class={statusItem.className}>
-                {statusItem.label}
-            </span>
-
-        </template>
-    </template>
-
-    <template if:false={cell.statusItems}>
-        <span class={cell.statusClass}>
-            {cell.value}
-        </span>
-    </template>
-
-</template>
+                                                <template if:false={cell.statusItems}>
+                                                    <span class={cell.statusClass}>
+                                                        {cell.value}
+                                                    </span>
+                                                </template>
+                                            </template>
 
                                             <template if:false={cell.isStatus}>
 
@@ -650,6 +654,18 @@
             </tbody>
 
         </table>
+
+        <!-- Load More: appends the next 50 records -->
+        <template if:true={hasMoreRecords}>
+            <div class="tli-load-more">
+                <lightning-button
+                    variant="neutral"
+                    label={loadMoreLabel}
+                    disabled={isLoadingMore}
+                    onclick={handleLoadMore}>
+                </lightning-button>
+            </div>
+        </template>
 
     </template>
     <!-- Empty state -->
