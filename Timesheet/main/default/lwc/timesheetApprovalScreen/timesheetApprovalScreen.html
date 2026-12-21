@@ -12,6 +12,24 @@
 
         </div>
 
+        <!-- Summary pills: Total / Approved / Pending (Apex aggregate over all matching records) -->
+        <div class="tli-summary-cards" role="group" aria-label="Manager approval summary" aria-busy={isSummaryLoading}>
+            <div class="tli-summary-card tli-summary-total" data-id="summary-total">
+                <span class="tli-summary-label">Total</span>
+                <span class="tli-summary-value">{summaryTotalText}</span>
+            </div>
+            <div class="tli-summary-card tli-summary-approved" data-id="summary-approved">
+                <span class="tli-summary-dot" aria-hidden="true"></span>
+                <span class="tli-summary-label">Approved</span>
+                <span class="tli-summary-value">{summaryApprovedText}</span>
+            </div>
+            <div class="tli-summary-card tli-summary-pending" data-id="summary-pending">
+                <span class="tli-summary-dot" aria-hidden="true"></span>
+                <span class="tli-summary-label">Pending</span>
+                <span class="tli-summary-value">{summaryPendingText}</span>
+            </div>
+        </div>
+
         <!-- Compact Filter & Search Toolbar -->
         <div class="tli-filter-toolbar">
 
@@ -183,9 +201,20 @@
         class="slds-m-right_x-small">
     </lightning-icon>
 
-    <span>
+    <span class="tli-banner-text">
         {recordBannerMessage}
     </span>
+
+    <template if:true={hasBannerSelection}>
+        <span class="tli-selected-badge" data-id="selected-badge">
+            <lightning-icon
+                icon-name="utility:check"
+                size="xx-small"
+                class="tli-selected-badge-icon">
+            </lightning-icon>
+            {bannerSelectedLabel}
+        </span>
+    </template>
 </div>
 </template>
 
@@ -419,6 +448,16 @@
 
                                                 </div>
 
+                                                <!-- Search Values (independent per column) -->
+                                                <input
+                                                    type="text"
+                                                    class="tli-filter-search"
+                                                    placeholder="Search values..."
+                                                    aria-label="Search values"
+                                                    data-col-id={col.id}
+                                                    value={col.filterSearchText}
+                                                    oninput={handleFilterSearchInput} />
+
                                                 <!-- Filter Actions -->
                                                 <div class="tli-filter-actions">
 
@@ -448,8 +487,14 @@
 
                                                 </div>
 
+                                                <div class="tli-filter-count">{col.filterCountText}</div>
+
                                                 <!-- Filter Options -->
                                                 <div class="tli-filter-list">
+
+                                                    <template if:false={col.hasFilterOptions}>
+                                                        <div class="tli-filter-empty">No matching values</div>
+                                                    </template>
 
                                                     <template
                                                         for:each={col.filterOptions}
@@ -726,7 +771,8 @@
                 id="bulk-reject-heading"
                 class="slds-modal__title slds-hyphenate">
 
-                Bulk Reject Records
+                <template if:true={isApproveMode}>Bulk Approve Records</template>
+                <template if:false={isApproveMode}>Bulk Reject Records</template>
 
             </h2>
 
@@ -734,6 +780,16 @@
 
         <div class="slds-modal__content slds-p-around_medium">
 
+            <template if:true={isApproveMode}>
+                <p class="slds-m-bottom_small" if:true={hasSelectedLineItems}>
+                    You have selected <strong>{selectedLineItemIds.length}</strong> line item(s) to approve.
+                </p>
+                <p class="slds-m-bottom_small" if:true={hasSelectedTimesheets}>
+                    You have selected <strong>{selectedTimesheetIds.length}</strong> timesheet(s) to approve.
+                </p>
+            </template>
+
+            <template if:false={isApproveMode}>
             <p class="slds-m-bottom_small">
 
                 You have selected
@@ -751,6 +807,7 @@
             onchange={handleBulkRejectionReasonChange}
             required>
         </lightning-input>
+            </template>
 
     </div>
 
@@ -764,8 +821,9 @@
     </lightning-button>
 
     <lightning-button
-    label="Confirm Reject"
-    variant="destructive"
+    label={confirmButtonLabel}
+    variant={confirmButtonVariant}
+    disabled={isConfirmDisabled}
     onclick={confirmBulkReject}>
 </lightning-button>
 

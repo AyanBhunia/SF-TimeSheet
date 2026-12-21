@@ -11,7 +11,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 1rem 1.25rem 0.9rem;
+    padding: 16px 1.25rem 12px;
     border-bottom: 1px solid #e2e8f0;
     background: #ffffff;
 }
@@ -19,15 +19,17 @@
 .tli-page-title {
     margin: 0;
     color: #102a56;
-    font-size: 1.35rem;
-    font-weight: 700;
-    line-height: 1.4;
+    font-size: 22px;
+    font-weight: 500;
+    line-height: 1.3;
 }
 
 .tli-page-subtitle {
-    margin: 0.2rem 0 0;
+    margin: 4px 0 0;
     color: #64748b;
-    font-size: 0.8rem;
+    font-size: 13px;
+    font-weight: 400;
+    line-height: 1.4;
 }
 
 .tli-refresh-btn {
@@ -39,8 +41,8 @@
     border-radius: 0.35rem;
     background: transparent;
     color: #0969da;
-    font-size: 0.8rem;
-    font-weight: 600;
+    font-size: 13px;
+    font-weight: 500;
     cursor: pointer;
 }
 
@@ -79,10 +81,10 @@
     display: flex;
     align-items: center;
     min-height: 16px;
-    margin-bottom: 4px;
+    margin-bottom: 8px;
     color: #102a56;
-    font-size: 0.75rem;
-    font-weight: 600;
+    font-size: 13px;
+    font-weight: 500;
     line-height: 16px;
 }
 
@@ -155,7 +157,7 @@
     border-radius: 6px;
     font-family: inherit;
     font-size: 12px;
-    font-weight: 700;
+    font-weight: 500;
     line-height: 1;
     white-space: nowrap;
     flex: 0 0 auto;
@@ -228,13 +230,42 @@
     border: 1px solid #f59e0b;
     border-radius: 0.375rem;
     color: #92400e;
-    font-size: 0.8125rem;
+    font-size: 13px;
+    font-weight: 400;
 }
 
 /* Info icon in the same brown as the banner text. */
 .tli-sticky-banner lightning-icon {
     --slds-c-icon-color-foreground-default: #92400e;
     --sds-c-icon-color-foreground-default: #92400e;
+}
+
+/* Pagination text stays left; it may wrap on narrow screens without pushing the badge off. */
+.tli-banner-text {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+/* Selected-count badge: right-aligned inside the banner, same height as the text line. */
+.tli-selected-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    flex: 0 0 auto;
+    margin-left: auto;
+    padding: 0 0.5rem;
+    line-height: 1.25rem;
+    background: #dbeafe;
+    border-radius: 999px;
+    color: #1d4ed8;
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.tli-sticky-banner .tli-selected-badge-icon {
+    --slds-c-icon-color-foreground-default: #1d4ed8;
+    --sds-c-icon-color-foreground-default: #1d4ed8;
 }
 
 /* Load More: centred below the table rows. */
@@ -279,16 +310,16 @@
     border-spacing: 0;
     table-layout: auto;
     background: #ffffff;
-    font-size: 0.8rem;
+    font-size: 13px;
 }
 
 .tli-table thead th {
     background: #d9eaf7;
     color: #16325c;
-    font-size: 0.8rem;
-    font-weight: 700;
+    font-size: 13px;
+    font-weight: 500;
     height: 40px;
-    padding: 8px 10px;
+    padding: 8px 12px;
     border-bottom: 2px solid #8fb8d8;
     border-right: 1px solid #b8d0e3;
     vertical-align: middle;
@@ -313,7 +344,7 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     color: #16325c;
-    font-weight: 700;
+    font-weight: 500;
 }
 
 .tli-th-actions {
@@ -448,8 +479,8 @@
     0 2px 5px rgba(15, 23, 42, 0.06);
 
     color: #1e293b;
-    font-size: 0.75rem;
-    font-weight: 500;
+    font-size: 13px;
+    font-weight: 400;
 }
 
 .tli-filter-header {
@@ -459,8 +490,8 @@
     padding-bottom: 0.4rem;
     border-bottom: 1px solid #e1eaf4;
     color: #17365f;
-    font-size: 0.8rem;
-    font-weight: 700;
+    font-size: 13px;
+    font-weight: 500;
 }
 
 .tli-filter-close {
@@ -480,7 +511,7 @@
     display: flex;
     align-items: center;
     gap: 0.5rem;
-    font-size: 0.7rem;
+    font-size: 13px;
 }
 
 .tli-filter-link {
@@ -488,7 +519,7 @@
     border: 0;
     background: transparent;
     color: #0969da;
-    font-size: 0.7rem;
+    font-size: 13px;
     cursor: pointer;
     text-decoration: underline;
 }
@@ -515,7 +546,7 @@
     align-items: center;
     gap: 0.4rem;
     color: #334155;
-    font-size: 0.75rem;
+    font-size: 13px;
     white-space: normal;
     word-break: break-word;
     user-select: none;
@@ -531,6 +562,36 @@
 
 .tli-filter-opt-label {
     flex: 1;
+}
+
+/* Search Values inside a column filter popup. */
+.tli-filter-search {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 0.3rem 0.5rem;
+    border: 1px solid #cbdceb;
+    border-radius: 0.375rem;
+    background: #ffffff;
+    color: #1e293b;
+    font-size: 13px;
+}
+
+.tli-filter-search:focus {
+    outline: none;
+    border-color: #3b82f6;
+    box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.2);
+}
+
+.tli-filter-count {
+    color: #64748b;
+    font-size: 12px;
+}
+
+.tli-filter-empty {
+    padding: 0.35rem 0;
+    color: #64748b;
+    font-size: 13px;
+    font-style: italic;
 }
 
 .tli-filter-active {
@@ -629,14 +690,15 @@ input.tli-col-checkbox[data-indeterminate="true"]::after {
 }
 
 .tli-table tbody .tli-td {
-    padding: 0.7rem 0.75rem;
+    padding: 10px 12px;
     vertical-align: middle;
 
     border-right: 1px solid #d8e5f3 !important;
     border-bottom: 1px solid #d8e5f3 !important;
 
     color: #172b4d;
-    font-size: 0.8rem;
+    font-size: 13px;
+    font-weight: 400;
 }
 
 .tli-table tbody .tli-td:last-child {
@@ -651,19 +713,19 @@ input.tli-col-checkbox[data-indeterminate="true"]::after {
 
 .tli-cell-text {
     color: #172b4d;
-    font-weight: 500;
+    font-weight: 400;
 }
 
 .tli-cell-num {
     color: #172b4d;
-    font-weight: 600;
+    font-weight: 400;
     font-variant-numeric: tabular-nums;
 }
 
 .tli-td-num {
     width: 2.5rem;
     color: #47627d;
-    font-size: 0.75rem;
+    font-size: 13px;
     text-align: center;
 }
 
@@ -672,8 +734,8 @@ input.tli-col-checkbox[data-indeterminate="true"]::after {
     align-items: center;
     padding: 0.2rem 0.65rem;
     border-radius: 999px;
-    font-size: 0.7rem;
-    font-weight: 600;
+    font-size: 12px;
+    font-weight: 500;
     line-height: 1.2;
     white-space: nowrap;
 }
@@ -718,7 +780,7 @@ input.tli-col-checkbox[data-indeterminate="true"]::after {
     padding: 2.5rem 1rem;
     background: #ffffff;
     color: #64748b;
-    font-size: 0.875rem;
+    font-size: 13px;
     text-align: center;
 }
 
@@ -762,6 +824,79 @@ input.tli-col-checkbox[data-indeterminate="true"]::after {
 .tli-timesheet-more {
     margin-top: 2px;
     color: #0969da;
-    font-size: 0.7rem;
-    font-weight: 600;
+    font-size: 12px;
+    font-weight: 500;
 }
+
+/* Summary pills: Total / Approved / Pending below the page heading. */
+.tli-summary-cards {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    margin: 12px 0;
+}
+
+.tli-summary-card {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 5px 12px;
+    border: 1px solid transparent;
+    border-radius: 20px;
+    font-size: 13px;
+    line-height: 1.2;
+}
+
+.tli-summary-label {
+    font-weight: 500;
+}
+
+.tli-summary-value {
+    font-weight: 500;
+}
+
+.tli-summary-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: currentColor;
+}
+
+/* Total: two-tone pill - dark slate label joined to a light slate count. */
+.tli-summary-total {
+    gap: 0;
+    padding: 0;
+    overflow: hidden;
+    background: #dce6f1;
+    border-color: #45658f;
+    color: #26364a;
+    font-weight: 500;
+}
+
+.tli-summary-total .tli-summary-label,
+.tli-summary-total .tli-summary-value {
+    padding: 5px 12px;
+    font-weight: 500;
+}
+
+.tli-summary-total .tli-summary-label {
+    background: #45658f;
+    color: #ffffff;
+}
+
+.tli-summary-total .tli-summary-value {
+    color: #26364a;
+}
+
+.tli-summary-approved {
+    background: #ecfdf3;
+    border-color: #a6e5c1;
+    color: #16834a;
+}
+
+.tli-summary-pending {
+    background: #eff6ff;
+    border-color: #b6d4fe;
+    color: #2874c7;
+}
+

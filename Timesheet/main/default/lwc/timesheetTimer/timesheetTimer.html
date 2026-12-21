@@ -59,6 +59,9 @@
                         <p class="slds-text-color_weak slds-text-body_small">{baseText}</p>
                     </div>
 
+                    <template if:true={timesheetLocked}>
+                        <p class="slds-text-align_center slds-text-color_weak slds-m-bottom_small">This week's timesheet is Approved and locked, so the timer is disabled.</p>
+                    </template>
                     <!-- Buttons -->
                     <div class="slds-text-align_center slds-m-top_medium">
                         <template if:false={isRunning}>

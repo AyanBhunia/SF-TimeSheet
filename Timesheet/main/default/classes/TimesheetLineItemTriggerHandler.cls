@@ -1,14 +1,278 @@
 
 public with sharing class TimesheetLineItemTriggerHandler extends TriggerHandler {
 
+    // Timesheets whose manager TimesheetApprovalController has verified for the action in progress.
+    public static Set<Id> authorizedTimesheetIds = new Set<Id>();
+
     private static String errorMessage = 'You do not have access, Please contact system admin';
 
     protected override void beforeInsert() {
+        // Approved timesheet: its line items are locked (Partial Submit on or off).
+        validateLockedLines((List<Timesheet_Line_Item__c>)Trigger.new, null, false);
+        validateLineStatus((List<Timesheet_Line_Item__c>)Trigger.new, null);
         beforeInsert((List<Timesheet_Line_Item__c>)Trigger.new);
+
+        // A new line has no rejection to carry: a reason can only be written by an authorised manager
+        // rejection (see the update rule below), never when a line is created.
+        for (Timesheet_Line_Item__c item : (List<Timesheet_Line_Item__c>)Trigger.new) {
+            if (String.isNotBlank(item.Rejection_Notes__c) && !authorizedTimesheetIds.contains(item.Timesheet__c)) {
+                item.addError('A rejection reason can only be written by the manager when rejecting the line item.');
+            }
+        }
     }
 
     protected override void beforeUpdate() {
+        validateLockedLines((List<Timesheet_Line_Item__c>)Trigger.new, (Map<Id, Timesheet_Line_Item__c>)Trigger.oldMap, false);
+        validateLineStatus((List<Timesheet_Line_Item__c>)Trigger.new, (Map<Id, Timesheet_Line_Item__c>)Trigger.oldMap);
+        validateAbsenceBalance((List<Timesheet_Line_Item__c>)Trigger.new, (Map<Id, Timesheet_Line_Item__c>)Trigger.oldMap);
         beforeUpdate((List<Timesheet_Line_Item__c>)Trigger.new);
+
+        // Rejection reason protection. A reason can only change through an authorised manager action:
+        //  - approval (status to Approved) always leaves the line without a reason;
+        //  - rejection (Submitted to New) may write a non-blank reason, which replaces the old one;
+        //  - anything else (employee, HR/Admin, API, Data Loader, other automation) that adds, edits or
+        //    clears a reason is refused. Resubmission and unrelated edits do not touch the reason.
+        // Authorisation is the set above, filled by TimesheetApprovalController only after its manager
+        // check succeeded and only with the timesheets that were checked; a status change alone proves
+        // nothing. In memory only: no SOQL or DML.
+        Map<Id, Timesheet_Line_Item__c> oldMap = (Map<Id, Timesheet_Line_Item__c>)Trigger.oldMap;
+        for (Timesheet_Line_Item__c item : (List<Timesheet_Line_Item__c>)Trigger.new) {
+            Timesheet_Line_Item__c oldItem = oldMap.get(item.Id);
+            Boolean authorized = authorizedTimesheetIds.contains(item.Timesheet__c);
+            if (authorized && item.Line_Item_Status__c == 'Approved' && oldItem.Line_Item_Status__c != 'Approved') {
+                item.Rejection_Notes__c = null;
+            } else if (item.Rejection_Notes__c != oldItem.Rejection_Notes__c
+                && !(authorized
+                    && item.Line_Item_Status__c == 'New'
+                    && oldItem.Line_Item_Status__c == 'Submitted'
+                    && String.isNotBlank(item.Rejection_Notes__c))) {
+                item.addError('The rejection reason can only be changed by the manager when rejecting or approving the line item.');
+            }
+        }
+    }
+
+    protected override void beforeDelete() {
+        validateLockedLines((List<Timesheet_Line_Item__c>)Trigger.old, null, true);
+    }
+
+    // ------------------------------------------------------------------ Approved timesheet lock (line items)
+    // While the parent Timesheet__c is Approved, its line items cannot be created, deleted or changed (hours, date,
+    // project, activity, absence, type, notes, status, timer state, or moved to another timesheet). Runs in this
+    // trigger, so it covers the UI, every Apex entry point, flows, the API and Data Loader. The parent half
+    // (employee and week dates) and the state shared by both halves are in TimesheetTriggerHandler.
+
+    @TestVisible
+    private static final String LOCK_LINE_MESSAGE =
+        'This timesheet is Approved and locked. Its line items, hours, projects, notes and timers cannot be changed.';
+
+    // Fields of a line item that make up the approved data. Derived fields are not listed.
+    private static final List<String> LOCKED_LINE_FIELDS = new List<String>{
+        'Timesheet__c', 'Date__c', 'Duration__c', 'Project__c', 'Activity__c', 'Description__c', 'Type__c',
+        'Absence_Category__c', 'Line_Item_Status__c', 'Timer_Data__c', 'Rejection_Notes__c'
+    };
+
+    /** Line item before insert / update / delete. oldMap is null on insert; items is Trigger.old on delete. */
+    private static void validateLockedLines(List<Timesheet_Line_Item__c> items, Map<Id, Timesheet_Line_Item__c> oldMap, Boolean isDelete) {
+        if (TimesheetTriggerHandler.lockSkipped()) {
+            return;
+        }
+        Set<Id> sheetIds = new Set<Id>();
+        for (Timesheet_Line_Item__c li : items) {
+            Timesheet_Line_Item__c old = oldMap == null ? null : oldMap.get(li.Id);
+            if (li.Timesheet__c != null) {
+                sheetIds.add(li.Timesheet__c);
+            }
+            if (old != null && old.Timesheet__c != null) {
+                sheetIds.add(old.Timesheet__c);
+            }
+        }
+        sheetIds = TimesheetTriggerHandler.withoutDeleting(sheetIds);
+        if (sheetIds.isEmpty()) {
+            return;
+        }
+        Set<Id> approved = new ApprovedReader().approvedAmong(sheetIds);
+        if (approved.isEmpty()) {
+            return;
+        }
+        for (Timesheet_Line_Item__c li : items) {
+            Timesheet_Line_Item__c old = oldMap == null ? null : oldMap.get(li.Id);
+            Boolean inApproved = approved.contains(li.Timesheet__c) || (old != null && approved.contains(old.Timesheet__c));
+            if (!inApproved) {
+                continue;
+            }
+            if (old == null || isDelete) {
+                li.addError(LOCK_LINE_MESSAGE); // insert or delete
+                continue;
+            }
+            List<String> changed = changedLockedFields(li, old);
+            if (changed.isEmpty()) {
+                continue;
+            }
+            // The Approved cascade may bring a Submitted line to Approved while the timesheet trigger runs it.
+            if (TimesheetTriggerHandler.cascadingNow() && changed.size() == 1 && changed[0] == 'Line_Item_Status__c') {
+                continue;
+            }
+            li.addError(LOCK_LINE_MESSAGE);
+        }
+    }
+
+    /**
+     * Line item before insert / update: the line Status is never typed by hand. A change is allowed only while the
+     * parent cascade runs, under a line permit that names the parent timesheet and that exact status, or by an HR
+     * Admin within TimesheetTriggerHandler.hrLineTransitionAllowed. (The Approved lock above runs first and refuses
+     * every change to the lines of an Approved timesheet, HR included.) A line is created New or blank.
+     */
+    private static void validateLineStatus(List<Timesheet_Line_Item__c> items, Map<Id, Timesheet_Line_Item__c> oldMap) {
+        if (TimesheetTriggerHandler.statusSkipped()) {
+            return;
+        }
+        Boolean hr = null;
+        for (Timesheet_Line_Item__c li : items) {
+            if (li.hasErrors()) {
+                continue; // already refused (for example by the Approved lock): keep that clearer message
+            }
+            if (oldMap == null) {
+                if (li.Line_Item_Status__c != null && li.Line_Item_Status__c != 'New'
+                    && !TimesheetTriggerHandler.linePermitOpen(li.Timesheet__c, li.Line_Item_Status__c)) {
+                    li.addError(TimesheetTriggerHandler.LINE_BLOCKED_MESSAGE);
+                }
+                continue;
+            }
+            Timesheet_Line_Item__c old = oldMap.get(li.Id);
+            String oldStatus = old == null || old.Line_Item_Status__c == null ? 'New' : old.Line_Item_Status__c;
+            String newStatus = li.Line_Item_Status__c == null ? 'New' : li.Line_Item_Status__c;
+            if (old == null || oldStatus == newStatus
+                || TimesheetTriggerHandler.cascadingNow()
+                || TimesheetTriggerHandler.linePermitOpen(li.Timesheet__c, newStatus)) {
+                continue;
+            }
+            if (hr == null) {
+                hr = TimesheetTriggerHandler.isHrAdmin(true);
+            }
+            if (!hr || !TimesheetTriggerHandler.hrLineTransitionAllowed(oldStatus, newStatus)) {
+                li.addError(TimesheetTriggerHandler.LINE_BLOCKED_MESSAGE);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ Absence balance at Submit
+    // Only the Absence hours being submitted are checked, never Attendance. A line is "being submitted" when its
+    // status goes from New to Submitted; Holiday absences and employees without an accrual setup are skipped;
+    // lines already Submitted (not yet approved) are not counted. The hours of every such line are added up per
+    // employee across the whole save, so splitting them over several lines or timesheets cannot get past the
+    // check. A refusal is an error on the Absence lines: the Submit update is all-or-none, so nothing is saved.
+    // Approval never runs this (the status goes to Approved, not Submitted). The cascade of an HR Admin's own parent status edit is exempt.
+
+    @TestVisible
+    private static final String ABSENCE_BALANCE_MESSAGE =
+        'The employee does not have enough available absence hours to submit this timesheet.';
+
+    private static void validateAbsenceBalance(List<Timesheet_Line_Item__c> items, Map<Id, Timesheet_Line_Item__c> oldMap) {
+        List<Timesheet_Line_Item__c> submitting = new List<Timesheet_Line_Item__c>();
+        Set<Id> sheetIds = new Set<Id>();
+        for (Timesheet_Line_Item__c li : items) {
+            Timesheet_Line_Item__c old = oldMap == null ? null : oldMap.get(li.Id);
+            if (old == null || li.hasErrors() || li.Timesheet__c == null) {
+                continue;
+            }
+            // Only an HR Admin's own parent status edit (and its cascade) is exempt; any other cascade, such as the
+            // one after a checked line submission, is still checked so it cannot be used to get past the balance.
+            if (TimesheetTriggerHandler.hrCascadeRunning(li.Timesheet__c)) {
+                continue;
+            }
+            String oldStatus = old.Line_Item_Status__c == null ? 'New' : old.Line_Item_Status__c;
+            if (li.Type__c == 'Absence'
+                && li.Absence_Category__c != 'Holiday'
+                && oldStatus == 'New'
+                && li.Line_Item_Status__c == 'Submitted'
+                && li.Duration__c != null && li.Duration__c > 0) {
+                submitting.add(li);
+                sheetIds.add(li.Timesheet__c);
+            }
+        }
+        if (submitting.isEmpty()) {
+            return;
+        }
+
+        Map<Id, Timesheet__c> sheets = new BalanceReader().sheets(sheetIds);
+        // An employee whose accrual inputs changed in a large save is recalculated in the background and flagged until
+        // then: refresh those now, so the balance read below is never stale.
+        Set<Id> pendingEmployees = new Set<Id>();
+        for (Timesheet__c ts : sheets.values()) {
+            if (ts.Employee__r != null && ts.Employee__r.Accrual_Recalc_Pending__c == true) {
+                pendingEmployees.add(ts.Employee__c);
+            }
+        }
+        if (!pendingEmployees.isEmpty()) {
+            EmployeeAccrualRecalculator.refreshNow(pendingEmployees);
+            sheets = new BalanceReader().sheets(sheetIds);
+        }
+        Map<Id, Decimal> requiredByEmployee = new Map<Id, Decimal>();
+        Map<Id, Decimal> allowedByEmployee = new Map<Id, Decimal>();
+        Map<Id, List<Timesheet_Line_Item__c>> linesByEmployee = new Map<Id, List<Timesheet_Line_Item__c>>();
+        Set<Id> creditedSheets = new Set<Id>();
+
+        for (Timesheet_Line_Item__c li : submitting) {
+            Timesheet__c ts = sheets.get(li.Timesheet__c);
+            if (ts == null || ts.Employee__c == null || ts.Employee__r == null
+                || ts.Employee__r.Accrual_Start_Date__c == null
+                || ts.Employee__r.Accrual_Divisor__c == null || ts.Employee__r.Accrual_Divisor__c <= 0) {
+                continue; // no accrual setup: nothing to validate
+            }
+            Id empId = ts.Employee__c;
+            if (!requiredByEmployee.containsKey(empId)) {
+                requiredByEmployee.put(empId, 0);
+                allowedByEmployee.put(empId, ts.Employee__r.Total_Absence_Hours_Available__c == null
+                    ? 0 : ts.Employee__r.Total_Absence_Hours_Available__c);
+                linesByEmployee.put(empId, new List<Timesheet_Line_Item__c>());
+            }
+            requiredByEmployee.put(empId, requiredByEmployee.get(empId) + li.Duration__c);
+            linesByEmployee.get(empId).add(li);
+            // This week's billable hours accrue leave, as in the former timesheet rule: credit each timesheet once.
+            if (creditedSheets.add(ts.Id) && ts.Billable_Hours__c != null) {
+                allowedByEmployee.put(empId, allowedByEmployee.get(empId) + ts.Billable_Hours__c / ts.Employee__r.Accrual_Divisor__c);
+            }
+        }
+
+        for (Id empId : requiredByEmployee.keySet()) {
+            if (requiredByEmployee.get(empId) > allowedByEmployee.get(empId)) {
+                for (Timesheet_Line_Item__c li : linesByEmployee.get(empId)) {
+                    li.addError(ABSENCE_BALANCE_MESSAGE);
+                }
+            }
+        }
+    }
+
+    // System mode on purpose: the check must see the real employee balance whatever the submitter can read.
+    private without sharing class BalanceReader {
+        public Map<Id, Timesheet__c> sheets(Set<Id> timesheetIds) {
+            return new Map<Id, Timesheet__c>([
+                SELECT Id, Employee__c, Billable_Hours__c,
+                       Employee__r.Accrual_Start_Date__c, Employee__r.Accrual_Divisor__c,
+                       Employee__r.Total_Absence_Hours_Available__c, Employee__r.Accrual_Recalc_Pending__c
+                FROM Timesheet__c
+                WHERE Id IN :timesheetIds
+            ]);
+        }
+    }
+
+    private static List<String> changedLockedFields(SObject now, SObject old) {
+        List<String> changed = new List<String>();
+        for (String field : LOCKED_LINE_FIELDS) {
+            if (now.get(field) != old.get(field)) {
+                changed.add(field);
+            }
+        }
+        return changed;
+    }
+
+    // System mode on purpose: the lock must see the real status whatever the user can read.
+    private without sharing class ApprovedReader {
+        public Set<Id> approvedAmong(Set<Id> timesheetIds) {
+            return new Map<Id, Timesheet__c>([
+                SELECT Id FROM Timesheet__c WHERE Id IN :timesheetIds AND Status__c = 'Approved'
+            ]).keySet();
+        }
     }
 
     protected override void afterInsert() {
@@ -448,10 +712,23 @@ public with sharing class TimesheetLineItemTriggerHandler extends TriggerHandler
         List<Timesheet__c> parentsToUpdate =
             new List<Timesheet__c>();
 
+        // An HR edit of a line of a non-partial timesheet also moves the parent (HR only, never during a manager
+        // action, the parent cascade or the status protection being off for other features' tests).
+        Boolean hrSync = oldMap != null
+            && !TimesheetTriggerHandler.statusSkipped()
+            && !TimesheetTriggerHandler.cascadingNow()
+            && !TimesheetNotifier.controllerManaged
+            && TimesheetTriggerHandler.isHrAdmin(true);
+
         for (Timesheet__c parent : parents) {
 
-            // Preserve existing behaviour for non-partial Timesheets.
-            if (parent.Is_Partial_Allowed__c == false) {
+            // The parent of an HR status change is being cascaded onto its lines: the lines must not flip it back.
+            if (TimesheetTriggerHandler.hrCascadeRunning(parent.Id)) {
+                continue;
+            }
+
+            // Preserve existing behaviour for non-partial Timesheets (HR line edits excepted).
+            if (parent.Is_Partial_Allowed__c == false && !hrSync) {
                 continue;
             }
 
@@ -491,6 +768,16 @@ public with sharing class TimesheetLineItemTriggerHandler extends TriggerHandler
                 newStatus = 'Submitted';
             }
 
+            // A line that is only being inserted (oldMap == null) is New, so it can never reject or reopen
+            // anything: it must not lower an Approved or Submitted parent (for example an Absence line added
+            // to a Submitted timesheet whose other lines are still New). Lowering happens only through a line
+            // status change (manager reject), which takes the other path.
+            if (oldMap == null
+                && (parent.Status__c == 'Approved'
+                    || (parent.Status__c == 'Submitted' && newStatus == 'New'))) {
+                continue;
+            }
+
             if (newStatus != parent.Status__c) {
                 parentsToUpdate.add(
                     new Timesheet__c(
@@ -512,7 +799,32 @@ public with sharing class TimesheetLineItemTriggerHandler extends TriggerHandler
     // these derived values are written in system mode. allOrNone=false keeps the old behaviour.
     private without sharing class ParentTimesheetWriter {
         public void updateRecords(List<Timesheet__c> records) {
-            Database.update(records, false, AccessLevel.SYSTEM_MODE);
+            // Status protection: this is the line-item sync, so each parent may take exactly the status computed for it.
+            // Snapshot first: Id/status pairs grouped by status, so no Id is ever permitted for another record's status.
+            Map<String, Set<Id>> byStatus = new Map<String, Set<Id>>();
+            for (Timesheet__c ts : records) {
+                if (ts.Id == null || !TimesheetTriggerHandler.isPermitStatus(ts.Status__c)) {
+                    continue;
+                }
+                Set<Id> ids = byStatus.get(ts.Status__c);
+                if (ids == null) {
+                    ids = new Set<Id>();
+                    byStatus.put(ts.Status__c, ids);
+                }
+                ids.add(ts.Id);
+            }
+            // One handle per status group; every handle that was opened is closed, whatever happens.
+            List<TimesheetTriggerHandler.StatusPermit> opened = new List<TimesheetTriggerHandler.StatusPermit>();
+            try {
+                for (String status : byStatus.keySet()) {
+                    opened.add(TimesheetTriggerHandler.openStatusPermit(byStatus.get(status), status));
+                }
+                Database.update(records, false, AccessLevel.SYSTEM_MODE);
+            } finally {
+                for (TimesheetTriggerHandler.StatusPermit permit : opened) {
+                    permit.close();
+                }
+            }
         }
     }
 }

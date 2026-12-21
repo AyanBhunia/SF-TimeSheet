@@ -1,0 +1,22 @@
+<template>
+    <!-- slds-theme_default paints the solid white surface; there is no body, so no blank space. -->
+    <div class="slds-theme_default slds-border_radius">
+        <div class="slds-p-vertical_small slds-p-horizontal_x-large slds-border_bottom">
+            <h1 class="slds-text-heading_medium slds-text-align_center">Confirm Submission</h1>
+        </div>
+        <div class="slds-p-horizontal_medium slds-p-vertical_x-small slds-border_top slds-text-align_right">
+            <lightning-button
+                label="Cancel"
+                class="slds-m-right_x-small"
+                disabled={isSubmitting}
+                onclick={handleCancel}
+            ></lightning-button>
+            <lightning-button
+                label="Confirm"
+                variant="brand"
+                disabled={isSubmitting}
+                onclick={handleConfirm}
+            ></lightning-button>
+        </div>
+    </div>
+</template>

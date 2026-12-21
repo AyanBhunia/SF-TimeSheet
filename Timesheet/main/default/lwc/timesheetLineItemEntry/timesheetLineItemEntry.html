@@ -102,14 +102,20 @@
                                 <template for:each={row.dates} for:item="day" for:index="dayIndex">
                                     <td key={day.name} class="slds-p-around_xx-small">
                                         <div class="slds-grid slds-grid_vertical slds-p-horizontal_xx-small">
-                                            <div class="slds-col slds-m-bottom_x-small">
+                                            <div class="slds-col slds-m-bottom_x-small hour-wrap">
                                                 <lightning-input type="number" label="Duration" variant="label-hidden" title="Duration" value={day.dur}
                                                     step="0.01" min="0" max="24" data-for="project" class={day.inputClass} disabled={day.disabledInput}
                                                     data-row-index={index} data-day-index={dayIndex} onchange={handleDurationChange} onkeydown={handleKeyDown}>
                                                 </lightning-input>
+                                                <template if:true={day.showApprovedIcon}>
+                                                    <lightning-icon class="status-icon status-approved" icon-name="utility:success" size="xx-small" alternative-text="Approved"></lightning-icon>
+                                                </template>
+                                                <template if:true={day.showRejectedIcon}>
+                                                    <lightning-icon class="status-icon status-rejected" icon-name="utility:error" size="xx-small" alternative-text="Rejected"></lightning-icon>
+                                                </template>
                                             </div>
                                             <div class="slds-col slds-text-align_center">
-                                                <button class={day.noteClass} title={day.tooltip} disabled={day.isdisable} data-for="project" data-row-index={index} data-day-index={dayIndex} onclick={handleNoteClick}>
+                                                <button class={day.noteClass} title={day.tooltip} disabled={day.noteDisabled} data-for="project" data-row-index={index} data-day-index={dayIndex} onclick={handleNoteClick}>
                                                     {day.noteLabel}
                                                 </button>
                                             </div>
@@ -156,13 +162,19 @@
                                 <template for:each={row.dates} for:item="day" for:index="dayIndex">
                                     <td key={day.name} class="slds-p-around_xx-small">
                                         <div class="slds-grid slds-grid_vertical slds-p-horizontal_xx-small">
-                                            <div class="slds-col slds-m-bottom_x-small">
+                                            <div class="slds-col slds-m-bottom_x-small hour-wrap">
                                                 <lightning-input type="number" label="Duration" variant="label-hidden" title="Duration" value={day.dur} step="0.01" min="0" max="24" data-for="absence" class={day.inputClass} disabled={day.disabledInput}
                                                     data-row-index={index} data-day-index={dayIndex} onchange={handleDurationChange} onkeydown={handleKeyDown}>
                                                 </lightning-input>
+                                                <template if:true={day.showApprovedIcon}>
+                                                    <lightning-icon class="status-icon status-approved" icon-name="utility:success" size="xx-small" alternative-text="Approved"></lightning-icon>
+                                                </template>
+                                                <template if:true={day.showRejectedIcon}>
+                                                    <lightning-icon class="status-icon status-rejected" icon-name="utility:error" size="xx-small" alternative-text="Rejected"></lightning-icon>
+                                                </template>
                                             </div>
                                             <div class="slds-col slds-text-align_center">
-                                                <button class={day.noteClass} title={day.tooltip} disabled={day.isdisable} data-for="absence" data-row-index={index} data-day-index={dayIndex} onclick={handleNoteClick}>
+                                                <button class={day.noteClass} title={day.tooltip} disabled={day.noteDisabled} data-for="absence" data-row-index={index} data-day-index={dayIndex} onclick={handleNoteClick}>
                                                     {day.noteLabel}
                                                 </button>
                                             </div>
@@ -218,6 +230,11 @@
                         <h2 id="modal-heading-01" class="slds-modal__title slds-hyphenate">Add Note</h2>
                     </header>
                     <div class="slds-modal__content slds-p-around_medium" id="modal-content-id-1">
+                        <template if:true={currentRejectionNotes}>
+                            <div class="slds-box slds-box_x-small slds-theme_error slds-m-bottom_small" role="alert">
+                                <strong>Manager Rejection Reason:</strong> {currentRejectionNotes}
+                            </div>
+                        </template>
                         <div class="slds-grid">
                             <div class="slds-col slds-size_1-of-1 slds-medium-size_11-of-12 slds-p-right_small">
                                 <lightning-textarea 
@@ -227,6 +244,7 @@
                                     placeholder="Type your description here..." 
                                     maxlength="255" 
                                     value={currentNoteDesc}
+                                    disabled={currentNoteReadOnly}
                                     onchange={handleModalDescriptionChange}>
                                 </lightning-textarea>
                                 <div class="slds-text-align_right slds-text-body_small slds-m-top_xx-small slds-text-color_weak">
@@ -234,7 +252,7 @@
                                 </div>
                             </div>
                             <div class="slds-col slds-size_1-of-1 slds-medium-size_1-of-12 slds-grid slds-grid_vertical slds-align-center">
-                                <lightning-button-icon icon-name="utility:paste" alternative-text="Paste Text" title="Paste Text"
+                                <lightning-button-icon icon-name="utility:paste" alternative-text="Paste Text" title="Paste Text" disabled={currentNoteReadOnly}
                                     class="slds-m-bottom_x-small" onclick={handlePasteText}></lightning-button-icon>
                                 <lightning-button-icon icon-name="utility:copy" alternative-text="Copy Text" title="Copy Text"
                                     onclick={handleCopyText}></lightning-button-icon>
@@ -242,8 +260,10 @@
                         </div>
                     </div>
                     <footer class="slds-modal__footer">
-                        <lightning-button label="Cancel" onclick={closeNoteModal} class="slds-m-right_x-small"></lightning-button>
-                        <lightning-button label="Save" variant="brand" onclick={saveNoteModal}></lightning-button>
+                        <lightning-button label={noteCancelLabel} onclick={closeNoteModal} class="slds-m-right_x-small"></lightning-button>
+                        <template if:false={currentNoteReadOnly}>
+                            <lightning-button label="Save" variant="brand" onclick={saveNoteModal}></lightning-button>
+                        </template>
                     </footer>
                 </div>
             </section>

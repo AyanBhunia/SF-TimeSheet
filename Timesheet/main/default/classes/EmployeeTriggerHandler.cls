@@ -5,6 +5,7 @@ public with sharing class EmployeeTriggerHandler extends TriggerHandler {
         populateEmployeeFields((List<Employee__c>)Trigger.new);
         populateEmployeeName((List<Employee__c>)Trigger.new);
         populateClientManager((List<Employee__c>)Trigger.new);
+        initialAccrualTotals((List<Employee__c>)Trigger.new);
     }
 
     protected override void beforeUpdate() {
@@ -12,6 +13,50 @@ public with sharing class EmployeeTriggerHandler extends TriggerHandler {
         populateEmployeeFields((List<Employee__c>)Trigger.new);
         populateEmployeeName((List<Employee__c>)Trigger.new);
         populateClientManager((List<Employee__c>)Trigger.new);
+    }
+
+    protected override void afterUpdate() {
+        refreshAccrualTotals((List<Employee__c>)Trigger.new, (Map<Id, Employee__c>)Trigger.oldMap);
+    }
+
+    /**
+     * The stored totals (Total_Accrued_Hours__c, Total_Absence_Hours__c) are built from Extra_Accrued_Hours__c,
+     * Extra_Absence_Hours__c and Accrual_Start_Date__c, so a change of any of them must refresh them. Detected by
+     * comparing the new and old values (null counts as 0), so only the employees that really changed are
+     * recalculated, and the recalculation's own update (which touches the totals only) never starts another one.
+     */
+    public static void refreshAccrualTotals(List<Employee__c> newList, Map<Id, Employee__c> oldMap) {
+        Map<Id, Date> changed = new Map<Id, Date>();
+        for (Employee__c emp : newList) {
+            Employee__c old = oldMap == null ? null : oldMap.get(emp.Id);
+            if (old == null) {
+                continue; // new employees get their totals in before insert (initialAccrualTotals), no query needed
+            }
+            if (valueOf(emp.Extra_Accrued_Hours__c) != valueOf(old.Extra_Accrued_Hours__c)
+                || valueOf(emp.Extra_Absence_Hours__c) != valueOf(old.Extra_Absence_Hours__c)
+                || emp.Accrual_Start_Date__c != old.Accrual_Start_Date__c) {
+                changed.put(emp.Id, emp.Accrual_Start_Date__c);
+            }
+        }
+        EmployeeAccrualRecalculator.recalculate(changed);
+    }
+
+    /**
+     * A new employee has no timesheets, so with an Accrual Start Date its totals are exactly its extra hours (what
+     * AccrualCalculationService gives an employee without approved timesheets). Set in memory before the insert: no
+     * query, no DML.
+     */
+    public static void initialAccrualTotals(List<Employee__c> newList) {
+        for (Employee__c emp : newList) {
+            if (emp.Accrual_Start_Date__c != null) {
+                emp.Total_Accrued_Hours__c = valueOf(emp.Extra_Accrued_Hours__c);
+                emp.Total_Absence_Hours__c = valueOf(emp.Extra_Absence_Hours__c);
+            }
+        }
+    }
+
+    private static Decimal valueOf(Decimal hours) {
+        return hours == null ? 0 : hours;
     }
 
     public static void populateClientManager(List<Employee__c> newList) {

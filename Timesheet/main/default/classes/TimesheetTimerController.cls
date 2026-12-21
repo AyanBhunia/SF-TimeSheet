@@ -11,6 +11,9 @@ public with sharing class TimesheetTimerController {
     private static final Decimal DEFAULT_WORKDAY_HOURS = 8;
     private static final Decimal MAX_DAY_HOURS = 24;
 
+    // Tests cannot change the org-wide Is_Partial_Allowed__c formula, so they can force the mode here.
+    @TestVisible private static Boolean partialAllowedOverride;
+
     // Timer state kept in Timer_Data__c.
     public class TimerState {
         public Long startMs;         // when the timer was started
@@ -73,7 +76,9 @@ public with sharing class TimesheetTimerController {
             return new Map<String, Object>{
                 'employeeId' => employeeId,
                 'projects' => projectOptions,
-                'activeTimer' => running.isEmpty() ? null : toTimerMap(ownedTimer(running[0].Id))
+                'activeTimer' => running.isEmpty() ? null : toTimerMap(ownedTimer(running[0].Id)),
+                // The timer works on today's timesheet; when that one is Approved it is locked, so the timer is too.
+                'timesheetLocked' => ![SELECT Id FROM Timesheet__c WHERE Employee__c = :employeeId AND Status__c = 'Approved' AND Start_Date__c <= TODAY AND End_Date__c >= TODAY WITH SECURITY_ENFORCED LIMIT 1].isEmpty()
             };
         } catch (Exception e) {
             throw error(messageOf(e));
@@ -102,12 +107,14 @@ public with sharing class TimesheetTimerController {
 
             // The duplicate rule allows one row per project + activity + day, so reuse it.
             List<Timesheet_Line_Item__c> existing = [
-                SELECT Id, Duration__c FROM Timesheet_Line_Item__c
+                SELECT Id, Duration__c, Line_Item_Status__c FROM Timesheet_Line_Item__c
                 WHERE Timesheet__c = :timesheet.Id AND Project__c = :projectId
                 AND Activity__c = :activity AND Date__c = :today
                 WITH SECURITY_ENFORCED
                 LIMIT 1
             ];
+            // Partial Submit on: only today's line item decides. Off: only the timesheet decides.
+            assertTimerAllowed(isPartial(timesheet), timesheet.Status__c, existing.isEmpty() ? null : existing[0].Line_Item_Status__c);
             Decimal baseHours = existing.isEmpty() ? 0 : nz(existing[0].Duration__c);
             assertBelowCap(baseHours);
 
@@ -172,6 +179,7 @@ public with sharing class TimesheetTimerController {
             Timesheet_Line_Item__c item = lockedTimer(lineItemId);
             TimerState state = applyLimit(item, stateOf(item));
             if (state.pauseStartMs != null) {
+                assertTimerAllowed(item);
                 // All of a timer's hours go on its start day's row.
                 if (item.Date__c != Date.today()) {
                     throw error('This timer was started on ' + item.Date__c.format() + ' and can only be saved or discarded now.');
@@ -197,7 +205,7 @@ public with sharing class TimesheetTimerController {
     public static void saveTimer(Id lineItemId, String description) {
         try {
             Timesheet_Line_Item__c item = lockedTimer(lineItemId);
-            assertEditable(item.Timesheet__r.Status__c);
+            assertTimerAllowed(item);
             if (item.Project__r.Active__c != true) {
                 throw error('Project ' + item.Project__r.Name + ' is no longer active. Discard the timer instead.');
             }
@@ -363,7 +371,7 @@ public with sharing class TimesheetTimerController {
     // Timesheets are created by the weekly flow; the timer only attaches to them.
     private static Timesheet__c timesheetFor(Id employeeId, Date day) {
         List<Timesheet__c> timesheets = [
-            SELECT Id, Status__c FROM Timesheet__c
+            SELECT Id, Status__c, Is_Partial_Allowed__c FROM Timesheet__c
             WHERE Employee__c = :employeeId AND Start_Date__c <= :day AND End_Date__c >= :day
             WITH SECURITY_ENFORCED
             ORDER BY Start_Date__c DESC, CreatedDate DESC // overlapping timesheets: use the latest
@@ -372,21 +380,38 @@ public with sharing class TimesheetTimerController {
         if (timesheets.isEmpty()) {
             throw error('No timesheet exists for ' + day.format() + '. Please contact your manager or HR to create it.');
         }
-        assertEditable(timesheets[0].Status__c);
         return timesheets[0];
     }
 
-    // Hours must not change once a timesheet is submitted or approved.
-    private static void assertEditable(String timesheetStatus) {
-        if (timesheetStatus == 'Submitted' || timesheetStatus == 'Approved') {
+    private static Boolean isPartial(Timesheet__c timesheet) {
+        return partialAllowedOverride != null ? partialAllowedOverride : timesheet.Is_Partial_Allowed__c == true;
+    }
+
+    private static void assertTimerAllowed(Timesheet_Line_Item__c item) {
+        Boolean partial = partialAllowedOverride != null ? partialAllowedOverride : item.Timesheet__r.Is_Partial_Allowed__c == true;
+        assertTimerAllowed(partial, item.Timesheet__r.Status__c, item.Line_Item_Status__c);
+    }
+
+    // Hours must not change once the submitted unit is closed. With Partial Submit that unit is the line
+    // item (its own status must be New; the timesheet status is ignored). Without it, it is the timesheet.
+    @TestVisible
+    private static void assertTimerAllowed(Boolean partial, String timesheetStatus, String lineItemStatus) {
+        // An Approved timesheet is locked whatever the Partial Submit setting: no timer may start, continue or save on it.
+        if (timesheetStatus == 'Approved') {
+            throw error('This timesheet is already approved, so the timer cannot change it. Discard the timer instead.');
+        }
+        if (partial) {
+            if (lineItemStatus == 'Submitted' || lineItemStatus == 'Approved') {
+                throw error('This line item is already ' + lineItemStatus.toLowerCase() + ', so the timer cannot change it. Discard the timer instead.');
+            }
+        } else if (timesheetStatus == 'Submitted' || timesheetStatus == 'Approved') {
             throw error('This timesheet is already ' + timesheetStatus.toLowerCase() + ', so the timer cannot change it. Discard the timer instead.');
         }
     }
 
     // Locking queries cannot be ordered, so the timesheet is picked by timesheetFor first and locked by Id here.
     private static Timesheet__c lockedTimesheet(Id timesheetId) {
-        Timesheet__c locked = [SELECT Id, Status__c FROM Timesheet__c WHERE Id = :timesheetId WITH SECURITY_ENFORCED FOR UPDATE];
-        assertEditable(locked.Status__c);
+        Timesheet__c locked = [SELECT Id, Status__c, Is_Partial_Allowed__c FROM Timesheet__c WHERE Id = :timesheetId WITH SECURITY_ENFORCED FOR UPDATE];
         return locked;
     }
 
@@ -418,7 +443,8 @@ public with sharing class TimesheetTimerController {
         Id userId = UserInfo.getUserId();
         List<Timesheet_Line_Item__c> items = [
             SELECT Id, Date__c, Duration__c, Description__c, Activity__c, Employee__c, Timer_Data__c,
-                   Project__c, Project__r.Name, Project__r.Active__c, Timesheet__r.Status__c
+                   Project__c, Project__r.Name, Project__r.Active__c, Timesheet__r.Status__c,
+                   Timesheet__r.Is_Partial_Allowed__c, Line_Item_Status__c
             FROM Timesheet_Line_Item__c
             WHERE Id = :lineItemId AND Employee__r.User__c = :userId AND Timer_Data__c != null
             WITH SECURITY_ENFORCED

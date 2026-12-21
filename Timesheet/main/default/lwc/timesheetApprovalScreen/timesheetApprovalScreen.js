@@ -4,6 +4,7 @@ import approveLineItems from '@salesforce/apex/TimesheetApprovalController.appro
 import rejectLineItemsWithNotes from '@salesforce/apex/TimesheetApprovalController.rejectLineItemsWithNotes';
 import approveTimesheets from '@salesforce/apex/TimesheetApprovalController.approveTimesheets';
 import rejectTimesheets from '@salesforce/apex/TimesheetApprovalController.rejectTimesheets';
+import getApprovalSummary from '@salesforce/apex/TimesheetApprovalController.getApprovalSummary';
 import { ShowToastEvent } from 'lightning/platformShowToastEvent';
 import TIMESHEET_LINE_ITEM_OBJECT from '@salesforce/schema/Timesheet_Line_Item__c';
 
@@ -14,6 +15,9 @@ const fromOrg = r => { if (HAS_NS || !r || typeof r !== 'object') return r; cons
 
 // Records shown at first and added by each Load More click.
 const DISPLAY_PAGE_SIZE = 50;
+
+// Wait before asking Apex for new summary counts after Employee / Project changes.
+const SUMMARY_DEBOUNCE_MS = 300;
 
 // Timesheet names listed in the Timesheet column of a grouped row; the rest shows as "+N more".
 const TIMESHEET_NAMES_SHOWN = 3;
@@ -41,6 +45,8 @@ window.localStorage.getItem('managerApprovalDateRange') || 'Current Week';
 @track employeeSearch = '';
 @track projectFilter = 'All';
 @track isBulkRejectModalOpen = false;
+@track isApproveMode = false; // shared bulk modal: true = approve, false = reject
+_isApproving = false; // true while an approval request is in flight
 @track bulkRejectionReason = '';
 @track customStartDate =
 window.localStorage.getItem('managerApprovalCustomStartDate') || null;
@@ -89,6 +95,10 @@ _processedRowIds = new Set();
 @track _columnFilterSelections = {};
 @track _activeSortColId = 'employeeName';
 @track isTimesheetFilterOpen = false;
+// Column filter popups: ONE shared state decides which popup (column id) is open; null = none.
+@track activeFilterColumn = null;
+// "Search Values" text of each column filter popup, kept per column (survives closing / switching popups).
+@track _filterSearchText = {};
 @track timesheetFilterSelections = null;
 @track timesheetSortDirection = 'asc';
 @track allTimesheetNames = [];
@@ -97,9 +107,115 @@ allFilterValues = {};
 _dragColId = null;
 _dragTarget = null;
 
+// Summary cards (Total / Approved / Pending): counted by Apex over ALL matching records,
+// independent of the rows loaded in the table, Load More, sorting, grouping and client-only filters.
+@track summary = { total: 0, approved: 0, pending: 0 };
+@track isSummaryLoading = false;
+@track hasSummaryError = false;
+_summaryToken = 0;
+_summaryTimer = null;
+_appliedDateFilter = null; // date filter of the last table load (what the summary must match)
+
 // Initializes the screen.
 connectedCallback() {
     this.fetchData();
+    // A click anywhere outside an open filter popup closes it (clicks inside the popup and on the
+    // filter icons stop propagation before reaching the document).
+    this._closeFilterOnOutsideClick = () => {
+        if (this.activeFilterColumn !== null || this.isTimesheetFilterOpen) {
+            this.activeFilterColumn = null;
+            this.isTimesheetFilterOpen = false;
+        }
+    };
+    document.addEventListener('click', this._closeFilterOnOutsideClick);
+}
+
+disconnectedCallback() {
+    window.clearTimeout(this._summaryTimer);
+    document.removeEventListener('click', this._closeFilterOnOutsideClick);
+}
+
+get summaryTotalText() {
+    return this._summaryText(this.summary.total);
+}
+
+get summaryApprovedText() {
+    return this._summaryText(this.summary.approved);
+}
+
+get summaryPendingText() {
+    return this._summaryText(this.summary.pending);
+}
+
+// "-" when the summary could not be loaded, an ellipsis while it loads.
+_summaryText(value) {
+    if (this.hasSummaryError) {
+        return '-';
+    }
+
+    return this.isSummaryLoading ? '…' : String(value);
+}
+
+// Asks Apex for the summary counts; only the latest response is applied.
+// A failure only affects the cards (they show "-"), never the table.
+fetchSummary() {
+    const token = ++this._summaryToken;
+
+    this.isSummaryLoading = true;
+
+    // Same date filter the table was last loaded with (fetchData). Employee / Project changes only
+    // re-filter the loaded rows, so the summary must not pick up a half-entered Custom date that
+    // the table has not applied. Apex treats a Custom range with a missing date as "no date
+    // restriction", exactly as getTimesheetData does.
+    const date = this._appliedDateFilter || {
+        dateRange: this.dateRange,
+        customStartDate: this.customStartDate,
+        customEndDate: this.customEndDate
+    };
+
+    getApprovalSummary({
+        dateRange: date.dateRange,
+        customStartDate: date.customStartDate,
+        customEndDate: date.customEndDate,
+        employeeSearch: this.employeeSearch && this.employeeSearch.trim()
+            ? this.employeeSearch.trim()
+            : null,
+        projectName: this.projectFilter && this.projectFilter !== 'All'
+            ? this.projectFilter
+            : null
+    })
+        .then(result => {
+            if (token === this._summaryToken) {
+                this.summary = {
+                    total: result.total || 0,
+                    approved: result.approved || 0,
+                    pending: result.pending || 0
+                };
+                this.hasSummaryError = false;
+            }
+        })
+        .catch(error => {
+            if (token === this._summaryToken) {
+                this.hasSummaryError = true;
+                this.showToast(
+                    'Error',
+                    'Summary counts could not be loaded. ' +
+                        ((error && error.body && error.body.message) || (error && error.message) || ''),
+                    'error'
+                );
+            }
+        })
+        .finally(() => {
+            if (token === this._summaryToken) {
+                this.isSummaryLoading = false;
+            }
+        });
+}
+
+// Employee / Project typing and selection: refresh the summary after a short pause.
+_scheduleSummaryRefresh() {
+    window.clearTimeout(this._summaryTimer);
+    this._summaryTimer = window.setTimeout(() => this.fetchSummary(), SUMMARY_DEBOUNCE_MS);
 }
 
 // Checks for a custom date range.
@@ -221,16 +337,30 @@ const total = this.unitTotal;
 const grouped = this._groupLevels > 0;
 const unit = grouped ? (total === 1 ? 'group' : 'groups') : 'records';
 const detail = grouped ? ` (${this.totalCount} records)` : '';
-const selected = this.selectedLineItemIds.length + this.selectedTimesheetIds.length;
-const selectedText = selected > 0 ? ` ${selected} selected.` : '';
 
 if (shown < total) {
     const next = Math.min(DISPLAY_PAGE_SIZE, total - shown);
     const prefix = shown <= DISPLAY_PAGE_SIZE ? 'Showing first' : 'Showing';
-    return `${prefix} ${shown} of ${total} ${unit}${detail}. Use Load More below to see the next ${next}.${selectedText}`;
+    // While records are selected the count badge sits on the right, so the Load More hint is dropped.
+    const hint = this.hasBannerSelection ? '' : ` Use Load More below to see the next ${next}.`;
+    return `${prefix} ${shown} of ${total} ${unit}${detail}.${hint}`;
 }
 
-return `Showing all ${total} ${unit}${detail}.${selectedText}`;
+return `Showing all ${total} ${unit}${detail}.`;
+}
+
+// Number of selected records, from the same selection state Approve / Reject use (no separate counter).
+get bannerSelectedCount() {
+return this.selectedLineItemIds.length + this.selectedTimesheetIds.length;
+}
+
+// The count badge replaces nothing while loading; it only shows when something is selected.
+get hasBannerSelection() {
+return !this.isRetrieving && this.bannerSelectedCount > 0;
+}
+
+get bannerSelectedLabel() {
+return `${this.bannerSelectedCount} selected`;
 }
 
 // Label of the Load More button while the next page is being rendered.
@@ -301,7 +431,7 @@ allValues.forEach(value => {
     distinctValues.add(val);
 });
 
-const filterOptions = Array.from(distinctValues)
+const allFilterOptions = Array.from(distinctValues)
 .sort()
 .map(val => {
 const isChecked = selectedSet == null ? true : selectedSet.has(val);
@@ -314,7 +444,20 @@ return {
 
 });
 
+// "Search Values": narrows only the list that is shown. Checked state is never touched here.
+const searchText = this._filterSearchText[col.id] || '';
+const searchQuery = searchText.trim().toLowerCase();
+const filterOptions = searchQuery
+? allFilterOptions.filter(opt => opt.label.toLowerCase().includes(searchQuery))
+: allFilterOptions;
+
 return Object.assign({}, col, {
+isFilterOpen: this.activeFilterColumn === col.id,
+filterSearchText: searchText,
+filterCountText: searchQuery
+? filterOptions.length + ' of ' + allFilterOptions.length + ' values'
+: allFilterOptions.length + ' values',
+hasFilterOptions: filterOptions.length > 0,
 sortIcon: isAsc ? '↑' : '↓',
 
 sortTitle: isAsc
@@ -386,6 +529,16 @@ const token = ++this._fetchToken;
 this.isTableLoading = true;
 this.isRetrieving = true;
 this._resetVisibleRecords();
+
+// Summary cards refresh together with every table (re)load: first load, date change,
+// Refresh, Approve, Reject and Clear Filters all go through here.
+window.clearTimeout(this._summaryTimer);
+this._appliedDateFilter = {
+    dateRange: this.dateRange,
+    customStartDate: this.customStartDate,
+    customEndDate: this.customEndDate
+};
+this.fetchSummary();
 
 getTimesheetData({
 dateRange: this.dateRange,
@@ -1495,14 +1648,10 @@ event.stopPropagation();
 
 const colId = event.currentTarget.dataset.colId;
 
-this.columns = this.columns.map(col =>
-col.id === colId
-? Object.assign({}, col, {
-isFilterOpen: !col.isFilterOpen
-})
-
-: col
-);
+// One shared state: opening a popup closes whichever other one was open; clicking the open
+// one again closes it. Selections and search text are not touched.
+this.activeFilterColumn = this.activeFilterColumn === colId ? null : colId;
+this.isTimesheetFilterOpen = false;
 }
 
 // Closes a column filter.
@@ -1511,12 +1660,66 @@ event.stopPropagation();
 
 const colId = event.currentTarget.dataset.colId;
 
-this.columns = this.columns.map(col =>
-col.id === colId
-? Object.assign({}, col, { isFilterOpen: false })
-: col
-);
+if (this.activeFilterColumn === colId) {
+this.activeFilterColumn = null;
+}
 
+}
+
+// Distinct values of a column exactly as the popup lists them (blank -> "(Blank)").
+_distinctFilterValues(colId) {
+const values = new Set();
+(this.allFilterValues[colId] || []).forEach(value => {
+values.add(
+    value != null && String(value).trim() !== ''
+        ? String(value).trim()
+        : '(Blank)'
+);
+});
+return Array.from(values);
+}
+
+// Values currently listed in a popup after its Search Values text is applied.
+_searchedFilterValues(colId) {
+const query = (this._filterSearchText[colId] || '').trim().toLowerCase();
+const all = this._distinctFilterValues(colId);
+return query ? all.filter(v => v.toLowerCase().includes(query)) : all;
+}
+
+// Search Values typing: only this column's search text changes.
+handleFilterSearchInput(event) {
+event.stopPropagation();
+
+const colId = event.currentTarget.dataset.colId;
+this._filterSearchText = Object.assign({}, this._filterSearchText, {
+[colId]: event.target.value
+});
+}
+
+// Applies Select All (checked = true) / Clear All (checked = false) to the values shown by the
+// current search; selections outside the search results are kept. Returns false when no search
+// text is active so the caller keeps the original whole-column behaviour.
+_applyFilterToSearchResults(colId, checked) {
+if (!(this._filterSearchText[colId] || '').trim()) {
+return false;
+}
+
+const all = this._distinctFilterValues(colId);
+const current = this._columnFilterSelections[colId];
+const next = current == null ? new Set(all) : new Set(current);
+
+this._searchedFilterValues(colId).forEach(v => {
+if (checked) {
+    next.add(v);
+} else {
+    next.delete(v);
+}
+});
+
+this._columnFilterSelections = Object.assign({}, this._columnFilterSelections, {
+[colId]: next.size === all.length ? null : next
+});
+return true;
 }
 
 // Handles dropdown clicks.
@@ -1529,10 +1732,13 @@ handleFilterSelectAll(event) {
 event.stopPropagation();
 
 const colId = event.currentTarget.dataset.colId;
+
+if (!this._applyFilterToSearchResults(colId, true)) {
 const nextMap = Object.assign({}, this._columnFilterSelections);
 
 nextMap[colId] = null;
 this._columnFilterSelections = nextMap;
+}
 
 // Recomputes table rows.
 this._resetVisibleRecords();
@@ -1545,10 +1751,13 @@ handleFilterClearAll(event) {
 event.stopPropagation();
 
 const colId = event.currentTarget.dataset.colId;
+
+if (!this._applyFilterToSearchResults(colId, false)) {
 const nextMap = Object.assign({}, this._columnFilterSelections);
 
 nextMap[colId] = new Set();
 this._columnFilterSelections = nextMap;
+}
 
 // Recomputes table rows.
 this._resetVisibleRecords();
@@ -1625,6 +1834,8 @@ event.stopPropagation();
 
 this.isTimesheetFilterOpen =
     !this.isTimesheetFilterOpen;
+// Only one filter popup at a time: opening this one closes any column popup.
+this.activeFilterColumn = null;
 }
 
 handleTimesheetFilterClose(event) {
@@ -2089,6 +2300,7 @@ this.employeeSearch = event.target.value;
 // Recomputes table rows.
 this._resetVisibleRecords();
 this._recompute();
+this._scheduleSummaryRefresh();
 }
 
 // Handles project filter changes.
@@ -2097,6 +2309,7 @@ this.projectFilter = event.detail.value;
 // Recomputes table rows.
 this._resetVisibleRecords();
 this._recompute();
+this._scheduleSummaryRefresh();
 }
 
 // Resets table filters.
@@ -2111,6 +2324,7 @@ this.employeeSearch = '';
 this.projectFilter = 'All';
 
 this._columnFilterSelections = {};
+this._filterSearchText = {};
 
 // Clears row selection.
 this._clearSelection();
@@ -2162,7 +2376,27 @@ return true;
 // Kept only because the existing template still binds onmousedown to it.
 handleApproveMouseDown() {}
 
-// Approves the selected line items and/or timesheets.
+get hasSelectedLineItems() {
+    return this.selectedLineItemIds.length > 0;
+}
+
+get hasSelectedTimesheets() {
+    return this.selectedTimesheetIds.length > 0;
+}
+
+get confirmButtonLabel() {
+    return this.isApproveMode ? 'Confirm Approval' : 'Confirm Reject';
+}
+
+get isConfirmDisabled() {
+    return this.isApproveMode && this._isApproving;
+}
+
+get confirmButtonVariant() {
+    return this.isApproveMode ? 'success' : 'destructive';
+}
+
+// Opens the shared bulk modal in approve mode.
 handleApprove() {
     if (this.isNoSelection) {
         this.showToast(
@@ -2170,6 +2404,15 @@ handleApprove() {
             'Please select at least one record to approve.',
             'warning'
         );
+        return;
+    }
+    this.isApproveMode = true;
+    this.isBulkRejectModalOpen = true;
+}
+
+// Approves the selected line items and/or timesheets (existing logic, run on confirm).
+_executeApprove() {
+    if (this._isApproving) {
         return;
     }
 
@@ -2210,9 +2453,12 @@ handleApprove() {
         return;
     }
 
+    this._isApproving = true;
+
     Promise.all(requests)
         .then(() => {
             this._clearSelection();
+            this.closeBulkRejectModal();
             this.showToast(
                 'Success',
                 'Selected records approved successfully.',
@@ -2228,6 +2474,9 @@ handleApprove() {
                 'Approval failed.',
                 'error'
             );
+        })
+        .finally(() => {
+            this._isApproving = false;
         });
 }
 
@@ -2245,12 +2494,14 @@ return;
 
 
 this.bulkRejectionReason = '';
+this.isApproveMode = false;
 this.isBulkRejectModalOpen = true;
 }
 
 // Closes the rejection dialog.
 closeBulkRejectModal() {
 this.isBulkRejectModalOpen = false;
+this.isApproveMode = false;
 this.bulkRejectionReason = '';
 }
 
@@ -2261,6 +2512,10 @@ this.bulkRejectionReason = event.target.value;
 
 // Rejects selected line items.
 confirmBulkReject() {
+if (this.isApproveMode) {
+this._executeApprove();
+return;
+}
 if (!this.bulkRejectionReason || !this.bulkRejectionReason.trim()) {
 this.showToast('Warning', 'Please provide a reason for rejection.', 'warning');
 return;

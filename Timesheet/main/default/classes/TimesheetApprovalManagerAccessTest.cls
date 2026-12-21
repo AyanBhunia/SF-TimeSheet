@@ -158,28 +158,274 @@ private class TimesheetApprovalManagerAccessTest {
 
     // ---------------------------------------------------------------- timesheets
 
+    // ------------------------------------------- whole-week approval (Partial Allowed = FALSE)
+    // Is_Partial_Allowed__c is org-wide metadata, so these tests force the whole-timesheet path with
+    // TimesheetApprovalController.partialAllowedOverride and switch the approval rule on, so they run the
+    // same way in every org. Production checks are untouched: both switches only exist while tests run.
+
+    private static void useWholeTimesheetPath() {
+        TimesheetApprovalController.partialAllowedOverride = false;
+        TimesheetTriggerHandler.enforceApprovalRuleInTests = true;
+    }
+
+    private static String managerApprovesWhole(List<Id> timesheetIds) {
+        String res;
+        System.runAs(user(MANAGER_LAST_NAME)) {
+            Test.startTest();
+            res = TimesheetApprovalController.approveTimesheets(timesheetIds);
+            Test.stopTest();
+        }
+        return res;
+    }
+
+    private static void assertUntouched(Timesheet__c ts, String message) {
+        Assert.areEqual('Submitted', sheet(ts.Name).Status__c, message + ': timesheet stays Submitted');
+        for (Timesheet_Line_Item__c li : lines(ts.Id)) {
+            Assert.areEqual('Submitted', li.Line_Item_Status__c, message + ': lines stay Submitted');
+        }
+    }
+
     @isTest
-    static void managerApprovesTeamTimesheetsInBulk() {
+    static void testDataHoursAreWhatTheApprovalTestsAssume() {
+        Assert.isTrue([SELECT Met_Weekly_Hours__c FROM Timesheet__c WHERE Name = 'Mgr Full Week'].Met_Weekly_Hours__c,
+            '5 x 8h meets the Full Time weekly hours');
+        Assert.isFalse([SELECT Met_Weekly_Hours__c FROM Timesheet__c WHERE Name = 'Mgr Short Week'].Met_Weekly_Hours__c,
+            '2 x 8h = 16h does not meet the Full Time weekly hours');
+    }
+
+    @isTest
+    static void sixteenHourWholeWeekIsNotApprovedAndNothingChanges() {
+        useWholeTimesheetPath();
+        Timesheet__c shortWeek = sheet('Mgr Short Week');
+
+        String res = managerApprovesWhole(new List<Id>{ shortWeek.Id });
+
+        Assert.isTrue(res.startsWith('Error') && res.contains('weekly hours are not met'),
+            'The 16h week is refused with the weekly hours reason: ' + res);
+        assertUntouched(shortWeek, '16h week');
+    }
+
+    @isTest
+    static void fortyHourWholeWeekIsApproved() {
+        useWholeTimesheetPath();
+        Timesheet__c full = sheet('Mgr Full Week');
+
+        String res = managerApprovesWhole(new List<Id>{ full.Id });
+
+        Assert.areEqual('Success', res, res);
+        Assert.areEqual('Approved', sheet('Mgr Full Week').Status__c, 'The 40h week is Approved');
+        for (Timesheet_Line_Item__c li : lines(full.Id)) {
+            Assert.areEqual('Approved', li.Line_Item_Status__c, 'Every Submitted line is Approved');
+        }
+    }
+
+    @isTest
+    static void wholeWeekWithAnAlreadyApprovedLineIsStillApproved() {
+        useWholeTimesheetPath();
+        Timesheet__c full = sheet('Mgr Full Week');
+        // An earlier partial approval left one line Approved: the rest are Submitted, the week is complete.
+        System.runAs(user(ADMIN_LAST_NAME)) {
+            Timesheet_Line_Item__c first = lines(full.Id)[0];
+            first.Line_Item_Status__c = 'Approved';
+            update first;
+        }
+
+        String res = managerApprovesWhole(new List<Id>{ full.Id });
+
+        Assert.areEqual('Success', res, res);
+        Assert.areEqual('Approved', sheet('Mgr Full Week').Status__c, 'Approved lines do not block the week');
+    }
+
+    @isTest
+    static void blockedBulkApprovalWritesNothingForAnyTimesheet() {
+        useWholeTimesheetPath();
         Timesheet__c full = sheet('Mgr Full Week');
         Timesheet__c shortWeek = sheet('Mgr Short Week');
+
+        String res = managerApprovesWhole(new List<Id>{ full.Id, shortWeek.Id });
+
+        Assert.isTrue(res.startsWith('Error') && res.contains('Mgr Short Week'), 'The 16h week blocks the action: ' + res);
+        assertUntouched(full, 'Eligible week in a blocked bulk action');
+        assertUntouched(shortWeek, 'Short week in a blocked bulk action');
+    }
+
+    @isTest
+    static void wholeWeekWithANonSubmittedLineIsBlockedAndNothingChanges() {
+        useWholeTimesheetPath();
+        Timesheet__c full = sheet('Mgr Full Week');
+        // One line was rejected / is still New: the week cannot be approved as a whole.
+        System.runAs(user(ADMIN_LAST_NAME)) {
+            Timesheet_Line_Item__c first = lines(full.Id)[0];
+            first.Line_Item_Status__c = 'New';
+            update first;
+        }
+        Integer newLines = [SELECT COUNT() FROM Timesheet_Line_Item__c
+            WHERE Timesheet__c = :full.Id AND Line_Item_Status__c = 'New'];
+        Assert.areEqual(1, newLines, 'Setup: one line is New');
+        String statusBefore = sheet('Mgr Full Week').Status__c;
+
+        String res = managerApprovesWhole(new List<Id>{ full.Id });
+
+        Assert.isTrue(res.startsWith('Error') && res.contains('not Submitted or Approved'), 'Blocked: ' + res);
+        Assert.areEqual(statusBefore, sheet('Mgr Full Week').Status__c, 'Parent status is unchanged');
+        Assert.areEqual(0, [SELECT COUNT() FROM Timesheet_Line_Item__c
+            WHERE Timesheet__c = :full.Id AND Line_Item_Status__c = 'Approved'], 'No line was approved');
+        Assert.areEqual(4, [SELECT COUNT() FROM Timesheet_Line_Item__c
+            WHERE Timesheet__c = :full.Id AND Line_Item_Status__c = 'Submitted'], 'The Submitted lines stay Submitted');
+    }
+
+    @isTest
+    static void staleScreenCannotApproveAPartialTimesheetAsAWhole() {
+        TimesheetApprovalController.partialAllowedOverride = true;
+        TimesheetTriggerHandler.enforceApprovalRuleInTests = true;
+        Timesheet__c shortWeek = sheet('Mgr Short Week');
+
+        String res = managerApprovesWhole(new List<Id>{ shortWeek.Id });
+
+        Assert.isTrue(res.startsWith('Error') && res.contains('approve its line items'),
+            'A partial timesheet is not approved as a whole: ' + res);
+        assertUntouched(shortWeek, 'Partial timesheet sent to the whole-week action');
+    }
+
+    // ----------------------------------------- Approval rule on the Timesheet trigger (all paths)
+
+    @isTest
+    static void triggerBlocksApprovingASixteenHourWeekOnEveryPath() {
+        TimesheetTriggerHandler.enforceApprovalRuleInTests = true;
+        Timesheet__c shortWeek = sheet('Mgr Short Week');
+        System.runAs(user(ADMIN_LAST_NAME)) {
+            // Every line Approved but the hours are short: still refused.
+            List<Timesheet_Line_Item__c> items = lines(shortWeek.Id);
+            for (Timesheet_Line_Item__c li : items) {
+                li.Line_Item_Status__c = 'Approved';
+            }
+            update items;
+
+            shortWeek = sheet('Mgr Short Week');
+            shortWeek.Status__c = 'Approved';
+            Database.SaveResult result = Database.update(shortWeek, false);
+
+            Assert.isFalse(result.isSuccess(), 'Direct edit to Approved is refused');
+            Assert.isTrue(result.getErrors()[0].getMessage().contains('weekly hours are not met'),
+                'Reason is the weekly hours: ' + result.getErrors()[0].getMessage());
+            Assert.areNotEqual('Approved', sheet('Mgr Short Week').Status__c, 'Parent is not Approved');
+        }
+    }
+
+    @isTest
+    static void triggerBlocksApprovingAFullWeekWithOpenLines() {
+        TimesheetTriggerHandler.enforceApprovalRuleInTests = true;
+        System.runAs(user(ADMIN_LAST_NAME)) {
+            Timesheet__c full = sheet('Mgr Full Week');
+            full.Status__c = 'Approved';
+            Database.SaveResult result = Database.update(full, false);
+
+            Assert.isFalse(result.isSuccess(), 'Lines are still Submitted, so the week cannot be Approved');
+            Assert.isTrue(result.getErrors()[0].getMessage().contains('Some line items are not Approved'),
+                'Reason is the open lines: ' + result.getErrors()[0].getMessage());
+        }
+    }
+
+    @isTest
+    static void triggerAllowsApprovingAFullWeekWhenEveryLineIsApproved() {
+        TimesheetTriggerHandler.enforceApprovalRuleInTests = true;
+        System.runAs(user(ADMIN_LAST_NAME)) {
+            List<Timesheet_Line_Item__c> items = lines(sheet('Mgr Full Week').Id);
+            for (Timesheet_Line_Item__c li : items) {
+                li.Line_Item_Status__c = 'Approved';
+            }
+            update items;
+
+            Timesheet__c full = sheet('Mgr Full Week');
+            // With Partial Allowed on, the lines already closed the week; otherwise approve it directly.
+            if (full.Status__c != 'Approved') {
+                full.Status__c = 'Approved';
+                Database.SaveResult result = Database.update(full, false);
+                Assert.isTrue(result.isSuccess(), 'A 40h week with every line Approved can be Approved');
+            }
+            Assert.areEqual('Approved', sheet('Mgr Full Week').Status__c, 'The week is Approved');
+        }
+    }
+
+    @isTest
+    static void triggerRefusesToCreateATimesheetAsApproved() {
+        TimesheetTriggerHandler.enforceApprovalRuleInTests = true;
+        System.runAs(user(ADMIN_LAST_NAME)) {
+            Employee__c emp = [SELECT Id FROM Employee__c LIMIT 1];
+            Timesheet__c created = newTimesheet(emp.Id, user(MANAGER_LAST_NAME).Id, 'Born Approved', System.today().addDays(-100));
+            created.Status__c = 'Approved';
+
+            Database.SaveResult result = Database.insert(created, false);
+
+            Assert.isFalse(result.isSuccess(), 'A new timesheet has no lines or hours, so it cannot start Approved');
+        }
+    }
+
+    @isTest
+    static void alreadyApprovedTimesheetIsNotRecheckedOnLaterSaves() {
+        TimesheetTriggerHandler.enforceApprovalRuleInTests = true;
+        System.runAs(user(ADMIN_LAST_NAME)) {
+            List<Timesheet_Line_Item__c> items = lines(sheet('Mgr Full Week').Id);
+            for (Timesheet_Line_Item__c li : items) {
+                li.Line_Item_Status__c = 'Approved';
+            }
+            update items;
+            Timesheet__c full = sheet('Mgr Full Week');
+            if (full.Status__c != 'Approved') {
+                full.Status__c = 'Approved';
+                update full;
+            }
+
+            full = sheet('Mgr Full Week');
+            full.Name = 'Mgr Full Week Edited';
+            Database.SaveResult result = Database.update(full, false);
+
+            Assert.isTrue(result.isSuccess(), 'An unrelated edit of an Approved timesheet is not blocked');
+        }
+    }
+
+    // ------------------------------------- line-level approval (Partial Allowed = TRUE) is unchanged
+
+    @isTest
+    static void partialLineApprovalStillApprovesLinesOfASixteenHourWeekButNotTheWeek() {
+        TimesheetTriggerHandler.enforceApprovalRuleInTests = true;
+        Timesheet__c shortWeek = sheet('Mgr Short Week');
+        if (!shortWeek.Is_Partial_Allowed__c) {
+            return; // Line-level approval only applies when the org allows partial approval.
+        }
 
         String res;
         System.runAs(user(MANAGER_LAST_NAME)) {
             Test.startTest();
-            res = TimesheetApprovalController.approveTimesheets(new List<Id>{ full.Id, shortWeek.Id });
+            res = TimesheetApprovalController.approveLineItems(lineIds(shortWeek.Id));
             Test.stopTest();
         }
 
         Assert.areEqual('Success', res, res);
-        for (Id tsId : new List<Id>{ full.Id, shortWeek.Id }) {
-            for (Timesheet_Line_Item__c li : lines(tsId)) {
-                Assert.areEqual('Approved', li.Line_Item_Status__c, 'Every submitted line is Approved');
-            }
+        for (Timesheet_Line_Item__c li : lines(shortWeek.Id)) {
+            Assert.areEqual('Approved', li.Line_Item_Status__c, 'Line-level approval is not blocked by the weekly hours');
         }
+        Assert.areNotEqual('Approved', sheet('Mgr Short Week').Status__c,
+            'The week itself stays open until the weekly hours are met');
+    }
+
+    @isTest
+    static void partialLineApprovalStillClosesAFortyHourWeekWithTheRuleOn() {
+        TimesheetTriggerHandler.enforceApprovalRuleInTests = true;
+        Timesheet__c full = sheet('Mgr Full Week');
         if (!full.Is_Partial_Allowed__c) {
-            Assert.areEqual('Approved', sheet('Mgr Full Week').Status__c, 'Non-partial timesheet is Approved');
-            Assert.areEqual('Approved', sheet('Mgr Short Week').Status__c, 'Non-partial timesheet is Approved');
+            return;
         }
+
+        String res;
+        System.runAs(user(MANAGER_LAST_NAME)) {
+            Test.startTest();
+            res = TimesheetApprovalController.approveLineItems(lineIds(full.Id));
+            Test.stopTest();
+        }
+
+        Assert.areEqual('Success', res, res);
+        Assert.areEqual('Approved', sheet('Mgr Full Week').Status__c, 'All lines Approved on 40h closes the week');
     }
 
     @isTest
@@ -261,6 +507,7 @@ private class TimesheetApprovalManagerAccessTest {
         if (!submitForApproval(ts.Id)) {
             return;
         }
+        useWholeTimesheetPath();
 
         String res;
         System.runAs(user(MANAGER_LAST_NAME)) {
@@ -365,7 +612,7 @@ private class TimesheetApprovalManagerAccessTest {
     }
 
     private static Timesheet__c sheet(String name) {
-        return [SELECT Id, Status__c, Is_Partial_Allowed__c FROM Timesheet__c WHERE Name = :name LIMIT 1];
+        return [SELECT Id, Name, Status__c, Is_Partial_Allowed__c FROM Timesheet__c WHERE Name = :name LIMIT 1];
     }
 
     private static List<Timesheet_Line_Item__c> lines(Id tsId) {

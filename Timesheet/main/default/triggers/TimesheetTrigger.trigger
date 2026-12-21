@@ -1,6 +1,20 @@
-trigger TimesheetTrigger on Timesheet__c (before insert, before update, after insert, after update, after delete, after undelete) {
+trigger TimesheetTrigger on Timesheet__c (before insert, before update, before delete, after insert, after update, after delete, after undelete) {
+
+    // Deleting a whole timesheet takes its line items with it; the Approved lock must not block that cascade.
+    if (Trigger.isBefore && Trigger.isDelete) {
+        TimesheetTriggerHandler.noteDeleting(Trigger.old);
+        return;
+    }
 
     if (Trigger.isBefore) {
+
+        // Status protection: first, so a status typed by a user (UI, API, Data Loader, any profile) is refused before
+        // the sync below runs. Only the application's own Submit / approval / sync operations hold a permit, and
+        // only HR Admin may change a status by hand (within the documented transitions).
+        Set<Id> statusRefused = TimesheetTriggerHandler.validateStatusChanges(Trigger.new, Trigger.isUpdate ? Trigger.oldMap : null);
+
+        // Approved timesheet: employee and week dates are locked (its line items are locked in their own trigger).
+        TimesheetTriggerHandler.validateLockedTimesheets(Trigger.new, Trigger.isUpdate ? Trigger.oldMap : null);
 
         // Fill a blank Manager from the timesheet's Employee, so approvers can find it.
         TimesheetTriggerHandler.populateManagerFromEmployee(
@@ -11,6 +25,20 @@ trigger TimesheetTrigger on Timesheet__c (before insert, before update, after in
             TimesheetTriggerHandler.syncStatusFromLineItems(Trigger.new, Trigger.oldMap);
         }
 
+        // Approval Mode is write-once: derived here when the first submission moves the Status to Submitted, and never
+        // changed afterwards (after the status sync above, so it sees the final Status of this save).
+        TimesheetTriggerHandler.enforceApprovalMode(Trigger.new, Trigger.isUpdate ? Trigger.oldMap : null);
+
+        // Approval rule: Approved only when every line is Approved and the weekly hours are met (all paths).
+        // Records the status guard already refused are left out, so the user sees the guard's message.
+        List<Timesheet__c> toCheck = new List<Timesheet__c>();
+        for (Timesheet__c ts : Trigger.new) {
+            if (!Trigger.isUpdate || !statusRefused.contains(ts.Id)) {
+                toCheck.add(ts);
+            }
+        }
+        TimesheetTriggerHandler.enforceApprovalRule(toCheck, Trigger.isUpdate ? Trigger.oldMap : null);
+
         // A running timer's time is only added to its row when the timer is saved, and a submitted or
         // approved timesheet can no longer take it. So the week cannot be closed while a timer runs: it is checked
         // when the week is submitted (or approved without having been submitted). Approving a submitted week is
@@ -20,7 +48,8 @@ trigger TimesheetTrigger on Timesheet__c (before insert, before update, after in
             for (Timesheet__c ts : Trigger.new) {
                 String status = ts.Status__c;
                 String oldStatus = Trigger.oldMap.get(ts.Id).Status__c;
-                if (status != oldStatus && (status == 'Submitted' || (status == 'Approved' && oldStatus != 'Submitted'))) {
+                // A change the status protection already refused keeps its own, clearer message.
+                if (!statusRefused.contains(ts.Id) && status != oldStatus && (status == 'Submitted' || (status == 'Approved' && oldStatus != 'Submitted'))) {
                     closing.add(ts.Id);
                 }
             }

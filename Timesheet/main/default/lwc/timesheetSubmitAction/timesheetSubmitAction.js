@@ -1,5 +1,5 @@
 import { LightningElement, api } from 'lwc';
-import submitTimesheet from '@salesforce/apex/WeeklyTimesheetController.submitTimesheet';
+import TimesheetSubmitConfirmModal from 'c/timesheetSubmitConfirmModal';
 import { ShowToastEvent } from 'lightning/platformShowToastEvent';
 import { notifyRecordUpdateAvailable } from 'lightning/uiRecordApi';
 
@@ -17,14 +17,14 @@ export default class TimesheetSubmitAction extends LightningElement {
         this.isExecuting = true;
 
         try {
-            const result = await submitTimesheet({
-                timesheetId: this.recordId
+            // The modal runs the existing submit and closes with 'success' only when it worked.
+            // Cancel / X close it with no result and nothing happens here.
+            const result = await TimesheetSubmitConfirmModal.open({
+                size: 'small',
+                recordId: this.recordId
             });
-            setTimeout(() => {
-    window.location.reload();
-}, 1000);
 
-            if (result === 'Success') {
+            if (result === 'success') {
                 this.showToast(
                     'Success',
                     'Timesheet submitted successfully.',
@@ -34,8 +34,9 @@ export default class TimesheetSubmitAction extends LightningElement {
                 await notifyRecordUpdateAvailable([
                     { recordId: this.recordId }
                 ]);
-            } else {
-                this.showToast('Error', result, 'error');
+
+                // Reload the page right away (only after a successful submit) so the updated status shows.
+                window.location.reload();
             }
         } catch (error) {
             console.error('Timesheet submission error:', error);

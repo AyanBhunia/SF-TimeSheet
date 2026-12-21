@@ -142,20 +142,27 @@ export default class TimesheetLineItemEntry extends LightningElement {
     
     lastSeenStatus;
 
-    // Reload the page when the timesheet status changes from outside this component
-    // (e.g. the standard "Submit for Approval" button).
+    // Refresh this component when the timesheet status changes from outside it
+    // (e.g. the Submit quick action or the standard "Submit for Approval" button).
+    // Status flags always refresh; the grid rows reload only when there are no unsaved edits.
     @wire(getRecord, { recordId: '$recordId', fields: [STATUS_FIELD] })
     wiredStatus({ data }) {
         if (!data) return;
         const status = getFieldValue(data, STATUS_FIELD);
         if (this.lastSeenStatus !== undefined && status !== this.lastSeenStatus) {
-            window.location.reload();
+            this.loadTimesheet().then(() => {
+                if (!this.hasUnsavedChanges) {
+                    this.reloadGrid();
+                }
+            });
         }
         this.lastSeenStatus = status;
     }
 
     @track isNoteModalOpen = false;
     currentNoteDesc = '';
+    currentRejectionNotes = '';
+    currentNoteReadOnly = false;
     currentNoteContext = null;
     @track addProjectClass = '';
     @track addAbsenceClass = '';
@@ -500,22 +507,33 @@ const rNotes = includeId
                 record.dates[dayIndex].desc = (item.dbt__Description__c || item.Description__c) || '';
                 record.dates[dayIndex].id = includeId ? item.Id : null;
                 record.dates[dayIndex].isdisable = (dur === 0) || isLocked;
+                // An Approved line is green and stays clickable (read-only popup) even though the line is locked,
+                // whether or not it has a saved note.
+                // A blank line status falls back to the parent: an Approved timesheet shows its lines as Approved.
+                // An explicit Submitted / New / Approved line status is never overridden.
+                const isApprovedNote = (liStatus === 'Approved' || (!liStatus && this.TimesheetStatus === 'Approved')) && !rNotes;
+                record.dates[dayIndex].noteDisabled = ((dur === 0) || isLocked) && !rNotes && !isApprovedNote;
                 record.dates[dayIndex].disabledInput = isLocked;
                 record.dates[dayIndex].status = liStatus;
+                record.dates[dayIndex].showApprovedIcon = isApprovedNote;
+                record.dates[dayIndex].showRejectedIcon = !!rNotes || liStatus === 'Rejected';
                 record.dates[dayIndex].rejectionNotes = rNotes;
 
                 let tooltip = (item.dbt__Description__c || item.Description__c) || '';
                 if (rNotes) {
                     tooltip = (tooltip ? tooltip + '\n' : '') + 'Rejection Reason: ' + rNotes;
                 }
-                record.dates[dayIndex].tooltip = tooltip || 'Add Description';
+                record.dates[dayIndex].tooltip = tooltip || (isApprovedNote ? 'No note' : 'Add Description');
 
                 let btnClass = (item.dbt__Description__c || item.Description__c) ? 'note-button note-has-text' : 'note-button';
                 if (rNotes) {
                     btnClass += ' slds-button_destructive';
                 }
+                if (isApprovedNote) {
+                    btnClass += ' note-approved'; // green: approved note, view only
+                }
                 record.dates[dayIndex].noteClass = btnClass;
-                record.dates[dayIndex].noteLabel = (item.dbt__Description__c || item.Description__c) ? 'Note ✓' : (dur === 0 ? 'Note' : 'Note +');
+                record.dates[dayIndex].noteLabel = rNotes ? '⚠ Rejected' : (item.dbt__Description__c || item.Description__c) ? 'Note ✓' : ((dur === 0 || isApprovedNote) ? 'Note' : 'Note +');
                 record.dates[dayIndex].inputClass = (dur === 0) ? 'duration-empty' : '';
             };
 
@@ -577,6 +595,7 @@ const rNotes = includeId
             return {
                 id: null,
                 isdisable: true || this.isTimesheetLocked,
+                noteDisabled: true,
                 disabledInput: this.isTimesheetLocked,
                 status: null,
                 rejectionNotes: null,
@@ -614,6 +633,7 @@ const rNotes = includeId
     }
 
     handleProjectChange(event) {
+        if (this.isTimesheetLocked) return; // Approved: the whole timesheet is locked
         const rowIndex = event.target.dataset.rowIndex;
         const fieldName = event.target.name;
         const newValue = event.target.value;
@@ -684,6 +704,7 @@ const rNotes = includeId
     }
 
     handleDurationChange(event) {
+        if (this.isTimesheetLocked) return; // Approved: the whole timesheet is locked
         const rowIndex = event.target.dataset.rowIndex;
         const dayIndex = event.target.dataset.dayIndex;
         const dataFor = event.target.getAttribute('data-for'); // "project" or "absence"
@@ -730,8 +751,9 @@ const rNotes = includeId
         list[rowIndex].dates[dayIndex].dur = value;
         let isdisable = (value === 0) || list[rowIndex].dates[dayIndex].disabledInput;
         list[rowIndex].dates[dayIndex].isdisable = isdisable;
+        list[rowIndex].dates[dayIndex].noteDisabled = isdisable && !list[rowIndex].dates[dayIndex].rejectionNotes;
         let hasDesc = !!list[rowIndex].dates[dayIndex].desc;
-        list[rowIndex].dates[dayIndex].noteLabel = hasDesc ? 'Note ✓' : (isdisable ? 'Note' : 'Note +');
+        list[rowIndex].dates[dayIndex].noteLabel = list[rowIndex].dates[dayIndex].rejectionNotes ? '⚠ Rejected' : hasDesc ? 'Note ✓' : (isdisable ? 'Note' : 'Note +');
         list[rowIndex].dates[dayIndex].inputClass = isdisable ? 'duration-empty' : '';
 
         if (wasTruncated) {
@@ -740,6 +762,10 @@ const rNotes = includeId
             } catch(e) {}
         }
         this.hasUnsavedChanges = true;
+    }
+
+    get noteCancelLabel() {
+        return this.currentNoteReadOnly ? 'Close' : 'Cancel';
     }
 
     get characterCount() {
@@ -781,6 +807,11 @@ const rNotes = includeId
 
         let list = dataFor === 'project' ? this.projectsList : this.absenceList;
         this.currentNoteDesc = list[rowIndex].dates[dayIndex].desc || '';
+        this.currentRejectionNotes = list[rowIndex].dates[dayIndex].rejectionNotes || '';
+        // Locked lines (or lines with no hours) stay read-only: the popup only lets the employee view them.
+        this.currentNoteReadOnly = !!list[rowIndex].dates[dayIndex].isdisable || this.isTimesheetLocked
+            || list[rowIndex].dates[dayIndex].status === 'Approved'
+            || (!list[rowIndex].dates[dayIndex].status && this.TimesheetStatus === 'Approved');
 
         this.currentNoteContext = { rowIndex, dayIndex, dataFor };
         this.isNoteModalOpen = true;
@@ -796,15 +827,15 @@ const rNotes = includeId
     }
 
     saveNoteModal() {
-        if (!this.currentNoteContext) return;
+        if (!this.currentNoteContext || this.currentNoteReadOnly) return;
 
         const { rowIndex, dayIndex, dataFor } = this.currentNoteContext;
         let list = dataFor === 'project' ? this.projectsList : this.absenceList;
 
         let isdisable = list[rowIndex].dates[dayIndex].isdisable;
         list[rowIndex].dates[dayIndex].desc = this.currentNoteDesc;
-        list[rowIndex].dates[dayIndex].noteLabel = this.currentNoteDesc ? 'Note ✓' : (isdisable ? 'Note' : 'Note +');
-        list[rowIndex].dates[dayIndex].noteClass = this.currentNoteDesc ? 'note-button note-has-text' : 'note-button';
+        list[rowIndex].dates[dayIndex].noteLabel = this.currentRejectionNotes ? '⚠ Rejected' : this.currentNoteDesc ? 'Note ✓' : (isdisable ? 'Note' : 'Note +');
+        list[rowIndex].dates[dayIndex].noteClass = (this.currentNoteDesc ? 'note-button note-has-text' : 'note-button') + (this.currentRejectionNotes ? ' slds-button_destructive' : '');
 
         this.hasUnsavedChanges = true;
         this.isNoteModalOpen = false;
@@ -812,6 +843,7 @@ const rNotes = includeId
     }
 
     handleDeleteRow(event) {
+        if (this.isTimesheetLocked) return; // Approved: the whole timesheet is locked
         const rowIndex = parseInt(event.currentTarget.dataset.rowIndex);
         const type = event.currentTarget.dataset.type;
 
@@ -852,6 +884,7 @@ const rNotes = includeId
     }
 
     handleAbsenceChange(event) {
+        if (this.isTimesheetLocked) return; // Approved: the whole timesheet is locked
         const rowIndex = event.target.dataset.rowIndex;
         const newValue = event.target.value;
 
@@ -882,6 +915,7 @@ const rNotes = includeId
     }
 
     addNewProject(event) {
+        if (this.isTimesheetLocked) return; // Approved: the whole timesheet is locked
         this.addProjectClass = 'animate-spin';
         setTimeout(() => {
             this.addProjectClass = '';
@@ -893,6 +927,7 @@ const rNotes = includeId
     }
 
     addNewAbsence(event) {
+        if (this.isTimesheetLocked) return; // Approved: the whole timesheet is locked
         this.addAbsenceClass = 'animate-spin';
         setTimeout(() => {
             this.addAbsenceClass = '';
@@ -913,6 +948,7 @@ const rNotes = includeId
 
        // Save button: save, then reload the whole page so the header, status and actions refresh.
     async handleSave() {
+        if (this.isTimesheetLocked) return; // Approved: the whole timesheet is locked
         const saved = await this.confirmAndSave();
         if (saved) {
             // short delay so the "Records saved" toast shows before the page reloads
@@ -1216,6 +1252,7 @@ const rNotes = includeId
     }
 
     handleCopy(){
+        if (this.isTimesheetLocked) return; // Approved: the whole timesheet is locked
         if(this.prevTimesheetValue){
             this.fetchTimesheetData(this.prevTimesheetValue, result => {
                 // Only the project hours are copied. This week's absence rows (leave from the PTO tab

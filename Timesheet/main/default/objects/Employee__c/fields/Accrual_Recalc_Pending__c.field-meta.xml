@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>Accrual_Recalc_Pending__c</fullName>
+    <defaultValue>false</defaultValue>
+    <description>System use. True while a change to Extra Accrued Hours, Extra Absence Hours or Accrual Start Date is waiting for the employee's accrual totals to be recalculated in the background. Submit refreshes the totals first when this is true.</description>
+    <externalId>false</externalId>
+    <label>Accrual Recalculation Pending</label>
+    <trackFeedHistory>false</trackFeedHistory>
+    <trackHistory>false</trackHistory>
+    <trackTrending>false</trackTrending>
+    <type>Checkbox</type>
+</CustomField>

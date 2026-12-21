@@ -54,6 +54,147 @@ public with sharing class TimesheetApprovalController {
         }
     }
 
+    public class ApprovalSummary {
+        @AuraEnabled public Integer total { get; set; }
+        @AuraEnabled public Integer approved { get; set; }
+        @AuraEnabled public Integer pending { get; set; }
+
+        // Initializes an empty summary (all counts zero).
+        public ApprovalSummary() {
+            this.total = 0;
+            this.approved = 0;
+            this.pending = 0;
+        }
+    }
+
+    /**
+     * @description Approved / Pending / Total counts for the Manager Approval summary cards, for ALL records
+     *              of the current manager that match the date, employee and project filters (not just the
+     *              rows loaded in the table). Total = Approved + Pending.
+     *              Partial Allowed = TRUE : counts line items (Line_Item_Status__c Approved / Submitted).
+     *              Partial Allowed = FALSE: counts Timesheets (Status__c Approved / Submitted), each once,
+     *              when at least one line item in the date / project scope has the matching status.
+     *              Other statuses (New, Rejected, Partial *) are never counted.
+     *              Aggregate queries only: no records are returned, no DML.
+     */
+    @AuraEnabled
+    public static ApprovalSummary getApprovalSummary(
+        String dateRange,
+        Date customStartDate,
+        Date customEndDate,
+        String employeeSearch,
+        String projectName
+    ) {
+        List<Date> range = resolveSummaryDateRange(dateRange, customStartDate, customEndDate);
+        Boolean hasRange = range[0] != null && range[1] != null;
+
+        Map<String, Object> binds = new Map<String, Object>{ 'me' => UserInfo.getUserId() };
+
+        String lineDate = '';
+        if (hasRange) {
+            lineDate = ' AND Date__c >= :startDate AND Date__c <= :endDate';
+            binds.put('startDate', range[0]);
+            binds.put('endDate', range[1]);
+        }
+
+        String employeePredicate = '';
+        if (!String.isBlank(employeeSearch)) {
+            employeePredicate = ' AND Employee__r.Name LIKE :emp';
+            binds.put('emp', '%' + escapeLike(employeeSearch.trim()) + '%');
+        }
+
+        // Same row project as the table: Project__r.Name, or Absence_Category__c for Absence lines
+        // (a blank category is shown as 'Absence').
+        String projectPredicate = '';
+        if (!String.isBlank(projectName)) {
+            binds.put('proj', projectName);
+            projectPredicate =
+                ' AND ((Type__c != \'Absence\' AND Project__r.Name = :proj)' +
+                ' OR (Type__c = \'Absence\' AND (Absence_Category__c = :proj' +
+                (projectName == 'Absence' ? ' OR Absence_Category__c = null' : '') +
+                ')))';
+        }
+
+        ApprovalSummary summary = new ApprovalSummary();
+
+        // Partial Allowed = TRUE: one grouped aggregate, at most two result rows.
+        String lineQuery =
+            'SELECT Line_Item_Status__c s, COUNT(Id) c FROM Timesheet_Line_Item__c ' +
+            'WHERE Timesheet__c IN (SELECT Id FROM Timesheet__c ' +
+            'WHERE Manager__c = :me AND Is_Partial_Allowed__c = true' + employeePredicate + ') ' +
+            'AND Line_Item_Status__c IN (\'Submitted\', \'Approved\')' + lineDate + projectPredicate +
+            ' GROUP BY Line_Item_Status__c';
+        for (SObject row : Database.queryWithBinds(lineQuery, binds, AccessLevel.USER_MODE)) {
+            AggregateResult result = (AggregateResult) row;
+            Integer count = Integer.valueOf(result.get('c'));
+            if (result.get('s') == 'Approved') {
+                summary.approved += count;
+            } else if (result.get('s') == 'Submitted') {
+                summary.pending += count;
+            }
+        }
+
+        // Partial Allowed = FALSE: Timesheets counted once each (semi-join, never a join on the lines).
+        summary.pending += countTimesheets('Submitted', binds, employeePredicate, lineDate, projectPredicate);
+        summary.approved += countTimesheets('Approved', binds, employeePredicate, lineDate, projectPredicate);
+
+        summary.total = summary.approved + summary.pending;
+        return summary;
+    }
+
+    // Timesheets (Partial Allowed = FALSE) of the manager in the given status that have at least one
+    // line item in the same status within the date / project scope.
+    private static Integer countTimesheets(
+        String status,
+        Map<String, Object> baseBinds,
+        String employeePredicate,
+        String lineDate,
+        String projectPredicate
+    ) {
+        Map<String, Object> binds = baseBinds.clone();
+        binds.put('status', status);
+        String query =
+            'SELECT COUNT() FROM Timesheet__c ' +
+            'WHERE Manager__c = :me AND Is_Partial_Allowed__c = false AND Status__c = :status' +
+            employeePredicate + ' ' +
+            'AND Id IN (SELECT Timesheet__c FROM Timesheet_Line_Item__c ' +
+            'WHERE Line_Item_Status__c = :status' + lineDate + projectPredicate + ')';
+        return Database.countQueryWithBinds(query, binds, AccessLevel.USER_MODE);
+    }
+
+    // Escapes the SOQL LIKE wildcards so the search text is matched literally.
+    private static String escapeLike(String value) {
+        return value.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_');
+    }
+
+    // Same date boundaries as getTimesheetData (kept as a copy so that method stays unchanged).
+    // Returns [start, end]; both null means no date restriction (All Pending or an unknown range).
+    private static List<Date> resolveSummaryDateRange(
+        String dateRange,
+        Date customStartDate,
+        Date customEndDate
+    ) {
+        Date startDate;
+        Date endDate;
+        if (dateRange == 'Current Week') {
+            startDate = Date.today().toStartOfWeek();
+            endDate = startDate.addDays(6);
+        } else if (dateRange == 'Last Week') {
+            startDate = Date.today().toStartOfWeek().addDays(-7);
+            endDate = startDate.addDays(6);
+        } else if (dateRange == 'Current Month') {
+            startDate = Date.today().toStartOfMonth();
+            endDate = startDate.addMonths(1).addDays(-1);
+        } else if (dateRange == 'Last Month') {
+            startDate = Date.today().toStartOfMonth().addMonths(-1);
+            endDate = Date.today().toStartOfMonth().addDays(-1);
+        } else if (dateRange == 'Custom') {
+            startDate = customStartDate;
+            endDate = customEndDate;
+        }
+        return new List<Date>{ startDate, endDate };
+    }
+
     /**
      * @description Returns the submitted line items the current manager has to approve, with one SOQL query.
      *              Grouping, sorting, filtering and group totals are all done in the LWC
@@ -204,9 +345,17 @@ public static String approveTimesheets(List<Id> timesheetIds) {
     }
 
     Savepoint sp = Database.setSavepoint();
+    List<TimesheetTriggerHandler.StatusPermit> permits = new List<TimesheetTriggerHandler.StatusPermit>();
     try {
+        TimesheetNotifier.controllerManaged = true;
         Set<Id> ids = new Set<Id>(timesheetIds);
         assertIsManager(ids);
+        TimesheetLineItemTriggerHandler.authorizedTimesheetIds.addAll(ids);
+        // Status protection: only this manager action may approve the (non-partial) timesheets and their lines.
+        permits.add(TimesheetTriggerHandler.openStatusPermit(ids, 'Approved'));
+        permits.add(TimesheetTriggerHandler.openLineStatusPermit(ids, 'Approved'));
+        // Approval rule: nothing is approved (lines included) unless the whole action can be.
+        assertNonPartialApprovable(ids);
         updateNonPartialLineItems(ids, 'Approved', null);
         updateNonPartialTimesheetStatus(ids, 'Approved');
 
@@ -214,13 +363,19 @@ public static String approveTimesheets(List<Id> timesheetIds) {
         // "Submit for Approval"), so Approval History shows Approved.
         processSalesforceApprovals(ids, 'Approve', 'Approved by Manager');
 
-        TimesheetNotifier.decided(ids, 'Approved', null);
+        TimesheetNotifier.decided(ids, 'Approved', null, ids.size() > 1);
 
         return 'Success';
 
     } catch (Exception e) {
         Database.rollback(sp);
         return 'Error: ' + e.getMessage();
+    } finally {
+        TimesheetNotifier.controllerManaged = false;
+        TimesheetLineItemTriggerHandler.authorizedTimesheetIds.clear();
+        for (TimesheetTriggerHandler.StatusPermit permit : permits) {
+            permit.close();
+        }
     }
 }
 
@@ -258,8 +413,22 @@ public static String approveLineItems(List<Id> lineItemIds) {
         }
 
         if (!itemsToApprove.isEmpty()) {
-            new ApprovalWriter().updateRecords(itemsToApprove);
-            TimesheetNotifier.lineItemsDecided(itemsToApprove, 'Approved', null);
+            for (Timesheet_Line_Item__c li : itemsToApprove) {
+                TimesheetLineItemTriggerHandler.authorizedTimesheetIds.add(li.Timesheet__c);
+            }
+            TimesheetNotifier.controllerManaged = true;
+            Set<Id> parentIds = new Set<Id>();
+            for (Timesheet_Line_Item__c li : itemsToApprove) {
+                parentIds.add(li.Timesheet__c);
+            }
+            TimesheetTriggerHandler.StatusPermit linePermit =
+                TimesheetTriggerHandler.openLineStatusPermit(parentIds, 'Approved');
+            try {
+                new ApprovalWriter().updateRecords(itemsToApprove);
+            } finally {
+                linePermit.close();
+            }
+            TimesheetNotifier.lineItemsDecidedBy(itemsToApprove, 'Approved', itemsToApprove.size() > 1);
         }
 
         // Parent status for partial Timesheets is handled by
@@ -267,6 +436,9 @@ public static String approveLineItems(List<Id> lineItemIds) {
         return 'Success';
     } catch (Exception e) {
         return 'Error: ' + e.getMessage();
+    } finally {
+        TimesheetNotifier.controllerManaged = false;
+        TimesheetLineItemTriggerHandler.authorizedTimesheetIds.clear();
     }
 }
 
@@ -308,8 +480,22 @@ public static String rejectLineItemsWithNotes(
         }
 
         if (!itemsToReject.isEmpty()) {
-            new ApprovalWriter().updateRecords(itemsToReject);
-            TimesheetNotifier.lineItemsDecided(itemsToReject, 'Rejected', rejectionNotes);
+            for (Timesheet_Line_Item__c li : itemsToReject) {
+                TimesheetLineItemTriggerHandler.authorizedTimesheetIds.add(li.Timesheet__c);
+            }
+            TimesheetNotifier.controllerManaged = true;
+            Set<Id> parentIds = new Set<Id>();
+            for (Timesheet_Line_Item__c li : itemsToReject) {
+                parentIds.add(li.Timesheet__c);
+            }
+            TimesheetTriggerHandler.StatusPermit linePermit =
+                TimesheetTriggerHandler.openLineStatusPermit(parentIds, 'New');
+            try {
+                new ApprovalWriter().updateRecords(itemsToReject);
+            } finally {
+                linePermit.close();
+            }
+            TimesheetNotifier.lineItemsDecidedBy(itemsToReject, 'Rejected', itemsToReject.size() > 1);
         }
 
         // Parent status for partial Timesheets is handled by
@@ -317,6 +503,9 @@ public static String rejectLineItemsWithNotes(
         return 'Success';
     } catch (Exception e) {
         return 'Error: ' + e.getMessage();
+    } finally {
+        TimesheetNotifier.controllerManaged = false;
+        TimesheetLineItemTriggerHandler.authorizedTimesheetIds.clear();
     }
 }
 
@@ -360,7 +549,7 @@ private static void updateNonPartialTimesheetStatus(
         FROM Timesheet__c
         WHERE Id IN :timesheetIds
     ]) {
-        if (timesheet.Is_Partial_Allowed__c == false) {
+        if (!isPartialAllowed(timesheet)) {
             timesheet.Status__c = newStatus;
             toUpdate.add(timesheet);
         }
@@ -379,6 +568,82 @@ private static final String NOT_YOUR_TEAM =
 private static AuraHandledException notYourTeam() {
     AuraHandledException e = new AuraHandledException(NOT_YOUR_TEAM);
     e.setMessage(NOT_YOUR_TEAM);
+    return e;
+}
+
+// Is_Partial_Allowed__c is a formula over custom metadata, so a test cannot set it on a record. Tests set this
+// instead, to run the whole-timesheet path whatever the org setting is. Ignored outside tests.
+@TestVisible private static Boolean partialAllowedOverride;
+
+private static Boolean isPartialAllowed(Timesheet__c ts) {
+    if (Test.isRunningTest() && partialAllowedOverride != null) {
+        return partialAllowedOverride;
+    }
+    return ts.Is_Partial_Allowed__c == true;
+}
+
+// Approval rule for Partial Allowed = FALSE (the whole timesheet is approved as a unit): the weekly hours
+// must be met and every line must be Submitted (or already Approved), so that after approving the submitted
+// lines ALL lines are Approved. Otherwise the whole action is blocked: no line is approved while the
+// timesheet stays Submitted. Partial timesheets are not checked here (their parent follows the lines).
+private static void assertNonPartialApprovable(Set<Id> timesheetIds) {
+    Map<Id, String> nonPartial = new Map<Id, String>();
+    List<String> hoursNotMet = new List<String>();
+    List<String> partialAllowed = new List<String>();
+    for (Timesheet__c ts : [
+        SELECT Id, Name, Is_Partial_Allowed__c, Met_Weekly_Hours__c
+        FROM Timesheet__c
+        WHERE Id IN :timesheetIds
+    ]) {
+        if (!isPartialAllowed(ts)) {
+            nonPartial.put(ts.Id, ts.Name);
+            if (ts.Met_Weekly_Hours__c != true) {
+                hoursNotMet.add(ts.Name);
+            }
+        } else {
+            partialAllowed.add(ts.Name);
+        }
+    }
+    // Stale screen: the Partial Allowed setting changed after the rows were loaded. A partial timesheet is
+    // approved line by line, so approving it as a whole here would approve lines with no weekly-hours check.
+    if (!partialAllowed.isEmpty()) {
+        throw approvalBlocked('Cannot approve ' + nameList(partialAllowed)
+            + ' as a whole timesheet: partial approval is allowed, so approve its line items. Refresh the page.');
+    }
+    if (nonPartial.isEmpty()) {
+        return;
+    }
+    if (!hoursNotMet.isEmpty()) {
+        throw approvalBlocked('Cannot approve: the weekly hours are not met for ' + nameList(hoursNotMet) + '.');
+    }
+
+    List<String> unsubmitted = new List<String>();
+    for (AggregateResult row : [
+        SELECT Timesheet__c ts
+        FROM Timesheet_Line_Item__c
+        WHERE Timesheet__c IN :nonPartial.keySet()
+        AND Line_Item_Status__c NOT IN ('Submitted', 'Approved')
+        GROUP BY Timesheet__c
+    ]) {
+        unsubmitted.add(nonPartial.get((Id) row.get('ts')));
+    }
+    if (!unsubmitted.isEmpty()) {
+        throw approvalBlocked('Cannot approve: ' + nameList(unsubmitted)
+            + ' has line items that are not Submitted or Approved (for example rejected or new lines).');
+    }
+}
+
+private static String nameList(List<String> names) {
+    List<String> shown = new List<String>();
+    for (Integer i = 0; i < names.size() && i < 5; i++) {
+        shown.add(names[i]);
+    }
+    return String.join(shown, ', ') + (names.size() > 5 ? ' and ' + (names.size() - 5) + ' more' : '');
+}
+
+private static AuraHandledException approvalBlocked(String message) {
+    AuraHandledException e = new AuraHandledException(message);
+    e.setMessage(message);
     return e;
 }
 
@@ -430,9 +695,15 @@ public static String rejectTimesheets(
     }
 
     Savepoint sp = Database.setSavepoint();
+    List<TimesheetTriggerHandler.StatusPermit> permits = new List<TimesheetTriggerHandler.StatusPermit>();
     try {
+        TimesheetNotifier.controllerManaged = true;
         Set<Id> ids = new Set<Id>(timesheetIds);
         assertIsManager(ids);
+        TimesheetLineItemTriggerHandler.authorizedTimesheetIds.addAll(ids);
+        // Status protection: only this manager action may send the timesheets and their lines back to New.
+        permits.add(TimesheetTriggerHandler.openStatusPermit(ids, 'New'));
+        permits.add(TimesheetTriggerHandler.openLineStatusPermit(ids, 'New'));
         updateNonPartialLineItems(ids, 'New', rejectionNotes);
         updateNonPartialTimesheetStatus(ids, 'New');
 
@@ -440,13 +711,19 @@ public static String rejectTimesheets(
         // shows Rejected with the manager's notes as the comment.
         processSalesforceApprovals(ids, 'Reject', rejectionNotes);
 
-        TimesheetNotifier.decided(ids, 'Rejected', rejectionNotes);
+        TimesheetNotifier.decided(ids, 'Rejected', rejectionNotes, ids.size() > 1);
 
         return 'Success';
 
     } catch (Exception e) {
         Database.rollback(sp);
         return 'Error: ' + e.getMessage();
+    } finally {
+        TimesheetNotifier.controllerManaged = false;
+        TimesheetLineItemTriggerHandler.authorizedTimesheetIds.clear();
+        for (TimesheetTriggerHandler.StatusPermit permit : permits) {
+            permit.close();
+        }
     }
 }
 

@@ -402,6 +402,7 @@ private class TimesheetTimerControllerTest {
 
     @isTest
     static void cannotStartOnASubmittedTimesheet() {
+        TimesheetTimerController.partialAllowedOverride = false;
         System.runAs(me()) {
             update new Timesheet__c(Id = timesheet().Id, Status__c = 'Submitted');
             try {
@@ -451,6 +452,7 @@ private class TimesheetTimerControllerTest {
 
     @isTest
     static void submittedTimesheetCannotChange() {
+        TimesheetTimerController.partialAllowedOverride = false;
         System.runAs(me()) {
             Id lineItemId = start();
             // Submitting with a running timer is refused now; this recreates a week that was closed some other way.
@@ -464,6 +466,169 @@ private class TimesheetTimerControllerTest {
             } catch (AuraHandledException e) {
                 assertFails('already submitted', e);
             }
+        }
+    }
+
+    // ---- Timer eligibility by Partial Submit mode ----
+
+    // Runs a timer, then closes the timesheet / line item behind its back (a timer cannot be running when the
+    // timesheet is submitted through the trigger), so Resume and Save can be checked with the given statuses.
+    private static Id pausedTimerWith(String timesheetStatus, String lineStatus) {
+        Id lineItemId = start();
+        Long now = Datetime.now().getTime();
+        setState(lineItemId, now - 3600000L, 0L, now, true); // paused after 1 h
+        String timerData = row(lineItemId).Timer_Data__c;
+        update new Timesheet_Line_Item__c(Id = lineItemId, Timer_Data__c = null, Line_Item_Status__c = lineStatus);
+        if (timesheetStatus != 'New') {
+            update new Timesheet__c(Id = timesheet().Id, Status__c = timesheetStatus);
+        }
+        update new Timesheet_Line_Item__c(Id = lineItemId, Timer_Data__c = timerData);
+        return lineItemId;
+    }
+
+    private static void setLineStatusOnExistingRow(String lineStatus) {
+        insert new Timesheet_Line_Item__c(
+            Timesheet__c = timesheet().Id, Project__c = project().Id, Activity__c = ACTIVITY,
+            Date__c = Date.today(), Duration__c = 1, Type__c = 'Attendance', Line_Item_Status__c = lineStatus
+        );
+    }
+
+    @isTest
+    static void partialOn_startRefusedWhenLineItemSubmittedOrApproved() {
+        TimesheetTimerController.partialAllowedOverride = true;
+        System.runAs(me()) {
+            setLineStatusOnExistingRow('Submitted');
+            try {
+                start();
+                Assert.fail('Expected an error');
+            } catch (AuraHandledException e) {
+                assertFails('line item is already submitted', e);
+            }
+            update new Timesheet_Line_Item__c(Id = [SELECT Id FROM Timesheet_Line_Item__c LIMIT 1].Id, Line_Item_Status__c = 'Approved');
+            try {
+                start();
+                Assert.fail('Expected an error');
+            } catch (AuraHandledException e) {
+                assertFails('line item is already approved', e);
+            }
+            Assert.areEqual(0, [SELECT COUNT() FROM Timesheet_Line_Item__c WHERE Timer_Data__c != null], 'No timer is started');
+        }
+    }
+
+    @isTest
+    static void partialOn_otherDaysItemsDoNotBlockToday() {
+        TimesheetTimerController.partialAllowedOverride = true;
+        System.runAs(me()) {
+            insert new Timesheet_Line_Item__c(
+                Timesheet__c = timesheet().Id, Project__c = project().Id, Activity__c = ACTIVITY,
+                Date__c = Date.today().addDays(-1), Duration__c = 1, Type__c = 'Attendance', Line_Item_Status__c = 'Submitted'
+            );
+            Id lineItemId = start();
+            Assert.isNotNull(row(lineItemId).Timer_Data__c, 'Only the selected day line item counts');
+        }
+    }
+
+    @isTest
+    static void partialOn_resumeAndSaveRefusedWhenLineItemSubmittedEvenIfTimesheetNew() {
+        TimesheetTimerController.partialAllowedOverride = true;
+        System.runAs(me()) {
+            Id blockedId = pausedTimerWith('New', 'Submitted');
+            try {
+                TimesheetTimerController.continueTimer(blockedId);
+                Assert.fail('Expected an error');
+            } catch (AuraHandledException e) {
+                assertFails('line item is already submitted', e);
+            }
+            try {
+                TimesheetTimerController.saveTimer(blockedId, null);
+                Assert.fail('Expected an error');
+            } catch (AuraHandledException e) {
+                assertFails('line item is already submitted', e);
+            }
+            TimesheetTimerController.discardTimer(blockedId); // can still be cleared
+            Assert.areEqual(0, [SELECT COUNT() FROM Timesheet_Line_Item__c WHERE Timer_Data__c != null], 'Discard still works');
+        }
+    }
+
+    @isTest
+    static void partialOff_startRefusedWhenTimesheetSubmittedOrApproved() {
+        TimesheetTimerController.partialAllowedOverride = false;
+        System.runAs(me()) {
+            for (String status : new List<String>{ 'Submitted', 'Approved' }) {
+                update new Timesheet__c(Id = timesheet().Id, Status__c = status);
+                try {
+                    start();
+                    Assert.fail('Expected an error');
+                } catch (AuraHandledException e) {
+                    assertFails('timesheet is already ' + status.toLowerCase(), e);
+                }
+            }
+            Assert.areEqual(0, [SELECT COUNT() FROM Timesheet_Line_Item__c WHERE Timer_Data__c != null], 'No timer is started');
+        }
+    }
+
+    @isTest
+    static void partialOff_resumeAndSaveRefusedWhenTimesheetSubmittedEvenIfLineItemNew() {
+        TimesheetTimerController.partialAllowedOverride = false;
+        System.runAs(me()) {
+            Id blockedId = pausedTimerWith('Submitted', 'New');
+            try {
+                TimesheetTimerController.continueTimer(blockedId);
+                Assert.fail('Expected an error');
+            } catch (AuraHandledException e) {
+                assertFails('timesheet is already submitted', e);
+            }
+            try {
+                TimesheetTimerController.saveTimer(blockedId, null);
+                Assert.fail('Expected an error');
+            } catch (AuraHandledException e) {
+                assertFails('timesheet is already submitted', e);
+            }
+        }
+    }
+
+    @isTest
+    static void statusMatrixDependsOnPartialMode() {
+        List<String> statuses = new List<String>{ 'New', 'Submitted', 'Approved' };
+        for (String parent : statuses) {
+            for (String line : statuses) {
+                // Partial Submit on: the line item status decides, except that an Approved timesheet is locked.
+                try {
+                    TimesheetTimerController.assertTimerAllowed(true, parent, line);
+                    Assert.areEqual('New', line, 'Partial on, parent ' + parent + ', line ' + line + ' must be refused');
+                    Assert.areNotEqual('Approved', parent, 'Partial on, an Approved timesheet is locked, line ' + line);
+                } catch (AuraHandledException e) {
+                    if (parent == 'Approved') {
+                        assertFails('timesheet is already approved', e);
+                    } else {
+                        Assert.areNotEqual('New', line, 'Partial on, parent ' + parent + ', line ' + line + ' must be allowed');
+                        assertFails('line item is already', e);
+                    }
+                }
+                // Partial Submit off: only the parent timesheet status matters.
+                try {
+                    TimesheetTimerController.assertTimerAllowed(false, parent, line);
+                    Assert.areEqual('New', parent, 'Partial off, parent ' + parent + ', line ' + line + ' must be refused');
+                } catch (AuraHandledException e) {
+                    Assert.areNotEqual('New', parent, 'Partial off, parent ' + parent + ', line ' + line + ' must be allowed');
+                    assertFails('timesheet is already', e);
+                }
+            }
+        }
+        TimesheetTimerController.assertTimerAllowed(true, 'Submitted', null); // new row: no status yet
+        TimesheetTimerController.assertTimerAllowed(false, 'New', 'Submitted');
+    }
+
+    @isTest
+    static void partialOn_newLineItemRunsFullTimerFlow() {
+        TimesheetTimerController.partialAllowedOverride = true;
+        System.runAs(me()) {
+            Id lineItemId = start();
+            Long now = Datetime.now().getTime();
+            setState(lineItemId, now - 3600000L, 0L, now, true);
+            TimesheetTimerController.continueTimer(lineItemId);
+            TimesheetTimerController.saveTimer(lineItemId, null);
+            Assert.isNull(row(lineItemId).Timer_Data__c, 'Saved');
         }
     }
 

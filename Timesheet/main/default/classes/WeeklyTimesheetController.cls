@@ -294,6 +294,9 @@ public with sharing class WeeklyTimesheetController {
             return 'Error: Please provide a valid Timesheet Id.';
         }
 
+        // Taken before any write below: if the lines or the parent cannot be saved, everything is undone together,
+        // so a timesheet is never left half submitted (and never keeps an Approval Mode from a failed submission).
+        Savepoint submitSavepoint;
         try {
             Timesheet__c ts = [
                 SELECT Id, Status__c
@@ -316,6 +319,18 @@ public with sharing class WeeklyTimesheetController {
             // Approved Timesheet cannot be submitted again
             if (ts.Status__c == 'Approved') {
                 return 'Error: Approved Timesheet cannot be submitted.';
+            }
+
+            // Partial Allowed = FALSE: the manager approves the whole timesheet, so it can only be sent for
+            // approval once the weekly hours are met. System mode: only two flags of this own timesheet are read.
+            Timesheet__c flags = [
+                SELECT Is_Partial_Allowed__c, Met_Weekly_Hours__c
+                FROM Timesheet__c
+                WHERE Id = :timesheetId
+                WITH SYSTEM_MODE
+            ];
+            if (flags.Is_Partial_Allowed__c == false && flags.Met_Weekly_Hours__c != true) {
+                return 'Error: The weekly hours are not met yet. Add the required hours before submitting this timesheet for approval.';
             }
 
             List<Timesheet_Line_Item__c> lineItems = [
@@ -341,22 +356,52 @@ public with sharing class WeeklyTimesheetController {
                 return 'Error: There are no new line items to submit.';
             }
 
-            // System mode on purpose: Timesheet User has no Edit on Line_Item_Status__c.
-            // Access is checked above (own timesheet only).
-            Database.update(itemsToSubmit, AccessLevel.SYSTEM_MODE);
+            submitSavepoint = Database.setSavepoint();
 
-            // Parent Timesheet becomes Submitted
-            ts.Status__c = 'Submitted';
+            // Approval Mode: this Submit is the Custom Submit, so the first one records Partial. The permit names this
+            // timesheet only and works only together with a Submitted parent status permit in the same save. It stays
+            // open across both updates below because the line update can already move the parent to Submitted (the
+            // line trigger syncs it); the trigger writes the mode in whichever save does that. A timesheet that
+            // already has a mode keeps it.
+            TimesheetTriggerHandler.PartialSubmitPermit modePermit =
+                TimesheetTriggerHandler.openPartialSubmitPermit(timesheetId);
+            try {
+                // System mode on purpose: Timesheet User has no Edit on Line_Item_Status__c.
+                // Access is checked above (own timesheet only).
+                // Status protection: this Submit is the one process allowed to move this timesheet's lines to Submitted.
+                TimesheetTriggerHandler.StatusPermit linePermit =
+                    TimesheetTriggerHandler.openLineStatusPermit(new Set<Id>{ timesheetId }, 'Submitted');
+                try {
+                    Database.update(itemsToSubmit, AccessLevel.SYSTEM_MODE);
+                } finally {
+                    linePermit.close();
+                }
 
-            // System mode on purpose: Timesheet User has no Edit on Timesheet__c.
-            // Access is checked above (own timesheet only).
-            Database.update(ts, AccessLevel.SYSTEM_MODE);
+                // Parent Timesheet becomes Submitted
+                ts.Status__c = 'Submitted';
+
+                // System mode on purpose: Timesheet User has no Edit on Timesheet__c.
+                // Access is checked above (own timesheet only).
+                // Status protection: this Submit is the one process allowed to move the status to Submitted.
+                TimesheetTriggerHandler.StatusPermit parentPermit =
+                    TimesheetTriggerHandler.openStatusPermit(new Set<Id>{ timesheetId }, 'Submitted');
+                try {
+                    Database.update(ts, AccessLevel.SYSTEM_MODE);
+                } finally {
+                    parentPermit.close();
+                }
+            } finally {
+                modePermit.close();
+            }
 
             TimesheetNotifier.submitted(new Set<Id>{ timesheetId });
 
             return 'Success';
 
         } catch (Exception e) {
+            if (submitSavepoint != null) {
+                Database.rollback(submitSavepoint);
+            }
             return 'Error: ' + e.getMessage();
         }
     }

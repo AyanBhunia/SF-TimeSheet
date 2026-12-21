@@ -238,7 +238,6 @@ public with sharing class DemoDataController {
                             Manager__c = emp.Manager__c,
                             Start_Date__c = week.startDate,
                             End_Date__c = week.endDate,
-                            Status__c = STATUS_NEW,
                             Is_Demo__c = true
                         ));
                     }
@@ -315,12 +314,13 @@ public with sharing class DemoDataController {
             Database.insert(items, AccessLevel.USER_MODE);
             // Approve in two steps: the first approval sets the employee's absence balance, which
             // Prevent_Insufficient_Absence_Hours checks when the week with sick leave is approved.
-            if (!approveFirst.isEmpty()) {
-                Database.update(approveFirst, AccessLevel.USER_MODE);
-            }
-            if (!approveSecond.isEmpty()) {
-                Database.update(approveSecond, AccessLevel.USER_MODE);
-            }
+            // Demo weeks follow the approval rule like any other timesheet (no exemption): the week's lines are
+            // approved first, and the timesheet becomes Approved only when the weekly hours are met. A week
+            // that does not meet them is left Submitted instead of failing the whole demo setup.
+            approveDemoLines(approveFirst);
+            approveDemoTimesheets(approveFirst);
+            approveDemoLines(approveSecond);
+            approveDemoTimesheets(approveSecond);
             Project__c legacy = projectsByName.get(PROJECT_LEGACY);
             if (legacy.Active__c) {
                 Database.update(new Project__c(Id = legacy.Id, Active__c = false), AccessLevel.USER_MODE);
@@ -331,6 +331,45 @@ public with sharing class DemoDataController {
             return state;
         } catch (Exception e) {
             throw toAuraException(e);
+        }
+    }
+
+    // Demo setup is one of the processes allowed to set the status (Approved, on the demo timesheets only);
+    // the approval rule still decides whether each one qualifies.
+    private static void approveDemoTimesheets(List<Timesheet__c> timesheets) {
+        if (timesheets.isEmpty()) {
+            return;
+        }
+        Set<Id> ids = new Map<Id, Timesheet__c>(timesheets).keySet();
+        TimesheetTriggerHandler.StatusPermit permit = TimesheetTriggerHandler.openStatusPermit(ids, STATUS_APPROVED);
+        try {
+            // System mode: nobody has edit access to Status__c any more; this permitted demo step is allowed to set it.
+            Database.update(timesheets, false, AccessLevel.SYSTEM_MODE);
+        } finally {
+            permit.close();
+        }
+    }
+
+    // Approves every line item of the given demo timesheets (one query, one update).
+    private static void approveDemoLines(List<Timesheet__c> timesheets) {
+        if (timesheets.isEmpty()) {
+            return;
+        }
+        Set<Id> timesheetIds = new Map<Id, Timesheet__c>(timesheets).keySet();
+        List<Timesheet_Line_Item__c> lines = [
+            SELECT Id FROM Timesheet_Line_Item__c WHERE Timesheet__c IN :timesheetIds
+        ];
+        for (Timesheet_Line_Item__c line : lines) {
+            line.Line_Item_Status__c = STATUS_APPROVED;
+        }
+        if (!lines.isEmpty()) {
+            TimesheetTriggerHandler.StatusPermit permit =
+                TimesheetTriggerHandler.openLineStatusPermit(timesheetIds, STATUS_APPROVED);
+            try {
+                update lines;
+            } finally {
+                permit.close();
+            }
         }
     }
 

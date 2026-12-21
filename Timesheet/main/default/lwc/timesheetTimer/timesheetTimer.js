@@ -28,6 +28,8 @@ export default class TimesheetTimer extends LightningElement {
     @api phoneOnly = false;
     isPhone = FORM_FACTOR === 'Small';
     isLoading = true;
+    // Today's timesheet is Approved: it is locked, so no timer can start on it.
+    timesheetLocked = false;
     formattedTime = '00:00:00';
 
     selectedProject = '';
@@ -107,6 +109,7 @@ export default class TimesheetTimer extends LightningElement {
         return getTimerInitData()
             .then(result => {
                 this.projectOptions = result.projects || [];
+                this.timesheetLocked = result.timesheetLocked === true;
                 this.applyTimer(result.activeTimer);
             })
             .catch(error => {
@@ -209,7 +212,7 @@ export default class TimesheetTimer extends LightningElement {
     }
 
     get startDisabled() {
-        return this.isLoading || !this.selectedProject || !this.selectedActivity;
+        return this.isLoading || this.timesheetLocked || !this.selectedProject || !this.selectedActivity;
     }
 
     get inputsDisabled() {
